@@ -73,6 +73,7 @@ HttpResponse HttpPost(const std::wstring& url,
  // 简单重试：最多 3 次，仅针对网络层失败（HTTP 4xx/5xx 不重试）
  for (int attempt = 1; attempt <= 3; ++attempt) {
  result = HttpResponse{};
+ result.url = url;
 
  HINTERNET hSession = ::WinHttpOpen(L"SpeakCraft/1.0",
  WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,

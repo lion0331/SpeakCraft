@@ -195,8 +195,9 @@ namespace
 		if (text.empty()) return;
 		if (!g_pVoice)
 		{
-			::CoCreateInstance(kCLSID_SpVoice, nullptr, CLSCTX_ALL,
+			HRESULT hrVoice = ::CoCreateInstance(kCLSID_SpVoice, nullptr, CLSCTX_ALL,
 				__uuidof(ISpVoice), reinterpret_cast<void**>(&g_pVoice));
+			(void)hrVoice;
 			if (g_pVoice)
 			{
 				// 朗读自然结束时由 SAPI 向主窗口投递 WM_APP_SPEECH_DONE。
@@ -1000,12 +1001,18 @@ namespace
 
 // ---- 程序入口 -------------------------------------------------------------
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
+int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
+	_In_ PWSTR pCmdLine, _In_ int nCmdShow)
 {
-	g_hInst = hInstance;
-	std::srand(static_cast<unsigned>(::GetTickCount()));
+	(void)hPrevInstance;
+	(void)pCmdLine;
+	(void)nCmdShow;
 
-	::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	g_hInst = hInstance;
+	std::srand(static_cast<unsigned>(::GetTickCount64()));
+
+	HRESULT hrCom = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	(void)hrCom;
 
 	INITCOMMONCONTROLSEX icc = {};
 	icc.dwSize = sizeof(icc);

@@ -17,14 +17,49 @@ std::wstring ToLower(std::wstring s) {
  return s;
 }
 
-std::wstring NormalizeEndpoint(const std::wstring& endpoint) {
- std::wstring url = endpoint;
- if (url.find(L"/chat/completions") == std::wstring::npos) {
- if (!url.empty() && url.back() != L'/') url += L'/';
- url += L"chat/completions";
+std::wstring TrimWs(const std::wstring& s) {
+ size_t begin = 0;
+ while (begin < s.size() && (s[begin] == L' ' || s[begin] == L'\t' ||
+ s[begin] == L'\r' || s[begin] == L'\n')) {
+ ++begin;
  }
+ size_t end = s.size();
+ while (end > begin && (s[end - 1] == L' ' || s[end - 1] == L'\t' ||
+ s[end - 1] == L'\r' || s[end - 1] == L'\n')) {
+ --end;
+ }
+ return s.substr(begin, end - begin);
+}
+
+std::wstring NormalizeEndpoint(const std::wstring& endpoint) {
+ std::wstring url = TrimWs(endpoint);
+ if (url.empty()) return url;
+
  if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
- return url;
+
+ // 分离 scheme://host 与 path，避免在 host 上误拼。
+ size_t schemePos = url.find(L"://");
+ size_t hostStart = (schemePos == std::wstring::npos) ? 0 : schemePos + 3;
+ size_t pathStart = url.find(L'/', hostStart);
+
+ std::wstring base = (pathStart == std::wstring::npos) ? url : url.substr(0, pathStart);
+ std::wstring path = (pathStart == std::wstring::npos) ? L"" : url.substr(pathStart);
+
+ // 去掉 path 末尾多余的斜杠。
+ while (!path.empty() && path.back() == L'/') path.pop_back();
+
+ if (path.find(L"/chat/completions") == std::wstring::npos) {
+ // 阿里云百炼 DashScope 的 OpenAI 兼容路径必须带 /compatible-mode/v1。
+ // 用户常只填 https://dashscope.aliyuncs.com，这里自动补全。
+ std::wstring lowerBase = ToLower(base);
+ if (lowerBase.find(L"dashscope.aliyuncs.com") != std::wstring::npos &&
+  path.find(L"/compatible-mode/") == std::wstring::npos) {
+  path += L"/compatible-mode/v1";
+ }
+ path += L"/chat/completions";
+ }
+
+ return base + path;
 }
 
 bool ContainsAny(const std::wstring& lowerModel, const std::vector<std::wstring>& keys) {
@@ -59,6 +94,13 @@ std::wstring ExtractContent(const nlohmann::json& root) {
 std::wstring BodySnippet(const std::string& body) {
  if (body.empty()) return L"";
  return nlohmann::utf8_to_wide(body.substr(0, std::min<size_t>(body.size(), 400)));
+}
+
+std::wstring HttpErrorText(const std::wstring& prefix, const HttpResponse& http) {
+ std::wstring msg = prefix + L" HTTP " + std::to_wstring(http.status);
+ if (!http.url.empty()) msg += L"\n请求地址: " + http.url;
+ if (!http.body.empty()) msg += L"\n响应内容: " + BodySnippet(http.body);
+ return msg;
 }
 
 } // namespace
@@ -100,10 +142,11 @@ LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt) {
  HttpResponse http = HttpPost(NormalizeEndpoint(cfg.endpoint), headers, body, cfg.timeoutMs);
  if (!http.ok) {
  result.error = L"大模型网络请求失败: " + http.error;
+ if (!http.url.empty()) result.error += L"\n请求地址: " + http.url;
  return result;
  }
  if (http.status != 200) {
- result.error = L"大模型接口 HTTP " + std::to_wstring(http.status) + L"\n" + BodySnippet(http.body);
+ result.error = HttpErrorText(L"大模型接口", http);
  return result;
  }
 
@@ -158,10 +201,11 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt, const std::
  HttpResponse http = HttpPost(NormalizeEndpoint(cfg.endpoint), headers, body, cfg.timeoutMs);
  if (!http.ok) {
  result.error = L"多模态大模型网络请求失败: " + http.error;
+ if (!http.url.empty()) result.error += L"\n请求地址: " + http.url;
  return result;
  }
  if (http.status != 200) {
- result.error = L"多模态大模型接口 HTTP " + std::to_wstring(http.status) + L"\n" + BodySnippet(http.body);
+ result.error = HttpErrorText(L"多模态大模型接口", http);
  return result;
  }
 
