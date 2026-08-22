@@ -100,6 +100,7 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
  llm.model = GetIniString(L"llm", L"model", L"qwen-omni-flash");
  llm.modelType = GetIniString(L"llm", L"model_type", L"auto");
  llm.timeoutMs = GetIniInt(L"llm", L"timeout_ms", 30000);
+ llm.feedbackEnabled = GetIniInt(L"llm", L"enable_feedback", 1) != 0;
  if (llm.timeoutMs < 1000) llm.timeoutMs = 30000;
  if (llm.timeoutMs > 300000) llm.timeoutMs = 300000;
 
@@ -126,6 +127,7 @@ void SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
  SetIniString(L"llm", L"model", llm.model);
  SetIniString(L"llm", L"model_type", llm.modelType);
  SetIniInt(L"llm", L"timeout_ms", llm.timeoutMs);
+ SetIniInt(L"llm", L"enable_feedback", llm.feedbackEnabled ? 1 : 0);
 
  SetIniInt(L"limits", L"daily_eval_limit", limits.dailyEvalLimit);
  SetIniInt(L"limits", L"daily_llm_limit", limits.dailyLlmLimit);

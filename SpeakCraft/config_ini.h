@@ -26,6 +26,7 @@ struct LlmConfig
  std::wstring model = L"qwen-omni-flash";
  std::wstring modelType = L"auto"; // auto / text / multimodal
  int timeoutMs = 30000;
+ bool feedbackEnabled = true; // 是否在评测后生成 AI 教学点评
 };
 
 struct Limits

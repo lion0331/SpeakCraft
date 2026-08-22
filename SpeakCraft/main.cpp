@@ -32,6 +32,8 @@ namespace
 	constexpr UINT WM_APP_EVAL_RESULT = WM_APP + 2;
 	constexpr UINT WM_APP_CHAT_RESULT = WM_APP + 3;
 	constexpr UINT WM_APP_SPEECH_DONE = WM_APP + 4;
+	constexpr UINT WM_APP_EVAL_SCORE = WM_APP + 5;
+	constexpr UINT WM_APP_EVAL_FEEDBACK = WM_APP + 6;
 	constexpr UINT_PTR kRecordPollTimer = 1;
 
 	HINSTANCE g_hInst = nullptr;
@@ -71,6 +73,18 @@ namespace
 		double comp = 0.0;
 		std::wstring wordsText;
 		std::wstring feedback;
+	};
+
+	// 评测评分即时返回：评测完成即先显示分数，不等大模型点评。
+	struct EvalScoreResult
+	{
+		bool ok = false;
+		std::wstring error;
+		double total = 0.0;
+		double acc = 0.0;
+		double flu = 0.0;
+		double comp = 0.0;
+		std::wstring wordsText;
 	};
 
 	struct ChatFlowResult
@@ -454,29 +468,41 @@ namespace
 			return 0;
 		}
 
-		PostStatus(p->hwnd, L"评测完成，正在生成 AI 教学点评…");
-		std::wstring wordsText = BuildWordsText(er);
-		std::wstring feedback;
-
-		if (!TryConsumeLlm())
+		// 评测完成，立即把评分推送到界面，不等待大模型点评。
 		{
-			feedback = L"（今日大模型调用次数已达上限，无法生成本次点评，请查看评分。）";
+			auto* score = new EvalScoreResult();
+			score->ok = true;
+			score->total = er.totalScore;
+			score->acc = er.accuracy;
+			score->flu = er.fluency;
+			score->comp = er.completeness;
+			score->wordsText = BuildWordsText(er);
+			PostMessageW(p->hwnd, WM_APP_EVAL_SCORE, 0, (LPARAM)score);
+		}
+
+		std::wstring feedback;
+		if (!g_llm.feedbackEnabled)
+		{
+			// 用户已在设置中关闭 AI 教学点评：不调用大模型，也不消耗额度。
+			feedback = L"（已关闭 AI 教学点评，可在“设置”中重新开启。）";
 		}
 		else
 		{
-			LlmResult lr = AskText(g_llm, BuildPrompt(p->refText, er.rawJson));
-			feedback = lr.success ? lr.content : (L"AI 点评失败：" + lr.error);
+			PostStatus(p->hwnd, L"评测完成，正在生成 AI 教学点评…");
+
+			if (!TryConsumeLlm())
+			{
+				feedback = L"（今日大模型调用次数已达上限，无法生成本次点评，请查看评分。）";
+			}
+			else
+			{
+				LlmResult lr = AskText(g_llm, BuildPrompt(p->refText, er.rawJson));
+				feedback = lr.success ? lr.content : (L"AI 点评失败：" + lr.error);
+			}
 		}
 
-		auto* res = new EvalFlowResult();
-		res->ok = true;
-		res->total = er.totalScore;
-		res->acc = er.accuracy;
-		res->flu = er.fluency;
-		res->comp = er.completeness;
-		res->wordsText = std::move(wordsText);
-		res->feedback = std::move(feedback);
-		PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM)res);
+		// 点评生成完毕后单独推送，更新点评区并恢复界面。
+		PostMessageW(p->hwnd, WM_APP_EVAL_FEEDBACK, 0, (LPARAM) new std::wstring(std::move(feedback)));
 
 		delete p;
 		return 0;
@@ -490,6 +516,7 @@ namespace
 		EnableWindow(GetDlgItem(hwnd, IDC_SETTINGS_BUTTON), FALSE);
 		EnableWindow(GetDlgItem(hwnd, IDC_BOOK_COMBO), FALSE);
 		EnableWindow(GetDlgItem(hwnd, IDC_LESSON_COMBO), FALSE);
+		EnableWindow(GetDlgItem(hwnd, IDC_LLM_FEEDBACK_CHECK), FALSE);
 		SetStatus(hwnd, L"处理中…");
 
 		auto* p = new ProcessParams();
@@ -523,6 +550,7 @@ namespace
 		EnableWindow(GetDlgItem(hwnd, IDC_SETTINGS_BUTTON), TRUE);
 		EnableWindow(GetDlgItem(hwnd, IDC_BOOK_COMBO), TRUE);
 		EnableWindow(GetDlgItem(hwnd, IDC_LESSON_COMBO), TRUE);
+		EnableWindow(GetDlgItem(hwnd, IDC_LLM_FEEDBACK_CHECK), TRUE);
 	}
 
 	// ---- 录音按钮 -------------------------------------------------------------
@@ -603,6 +631,8 @@ namespace
 		SendMessageW(cbBook, CB_SETCURSEL, 0, 0);
 
 		CheckDlgButton(hwnd, IDC_MODE_CHECK, g_freeMode ? BST_CHECKED : BST_UNCHECKED);
+		CheckDlgButton(hwnd, IDC_LLM_FEEDBACK_CHECK,
+			g_llm.feedbackEnabled ? BST_CHECKED : BST_UNCHECKED);
 		SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"AI 教学点评将显示在这里。");
 		UpdateUsage(hwnd);
 
@@ -613,7 +643,7 @@ namespace
 		SetStatus(hwnd, ready.c_str());
 	}
 
-	void HandleEvalResult(HWND hwnd, const EvalFlowResult& r)
+	void HandleEvalScore(HWND hwnd, const EvalScoreResult& r)
 	{
 		if (!r.ok)
 		{
@@ -631,7 +661,12 @@ namespace
 		_snwprintf_s(buf, _TRUNCATE, L"完整度：%.1f", r.comp);
 		SetDlgItemTextW(hwnd, IDC_COMPLETION_STATIC, buf);
 		SetDlgItemTextW(hwnd, IDC_WORDS_STATIC, r.wordsText.c_str());
-		SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, BeautifyFeedback(r.feedback).c_str());
+		SetStatus(hwnd, L"评测完成，正在生成 AI 教学点评…");
+	}
+
+	void HandleEvalFeedback(HWND hwnd, const std::wstring& feedback)
+	{
+		SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, BeautifyFeedback(feedback).c_str());
 		SetStatus(hwnd, L"完成。点击“朗读示范”可听标准发音。");
 		UpdateUsage(hwnd);
 	}
@@ -727,6 +762,20 @@ namespace
 					SetStatus(hwnd, L"已切回课文跟读模式（默认，极低费用）。");
 				}
 			}
+			else if (id == IDC_LLM_FEEDBACK_CHECK)
+			{
+				g_llm.feedbackEnabled =
+					(IsDlgButtonChecked(hwnd, IDC_LLM_FEEDBACK_CHECK) == BST_CHECKED);
+				SaveConfig(g_eval, g_llm, g_limits);
+				if (g_llm.feedbackEnabled)
+				{
+					SetStatus(hwnd, L"已开启 AI 教学点评：评测后自动生成点评。");
+				}
+				else
+				{
+					SetStatus(hwnd, L"已关闭 AI 教学点评：评测后仅显示评分。");
+				}
+			}
 			else if (id == IDC_SETTINGS_BUTTON)
 			{
 				DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_SETTINGS_DIALOG), hwnd,
@@ -751,11 +800,33 @@ namespace
 			if (!g_processing) SetStatus(hwnd, L"完成。点击“朗读示范”可听标准发音。");
 			return TRUE;
 		case WM_APP_EVAL_RESULT: {
+			// 评测失败或前置校验失败。
 			auto* r = reinterpret_cast<EvalFlowResult*>(lp);
 			if (r)
 			{
-				HandleEvalResult(hwnd, *r);
+				MessageBoxW(hwnd, r->error.c_str(), L"评测失败", MB_ICONWARNING);
+				SetStatus(hwnd, L"评测失败，请检查密钥/网络后重试。");
 				delete r;
+			}
+			EndProcessing(hwnd);
+			return TRUE;
+		}
+		case WM_APP_EVAL_SCORE: {
+			// 即评即输：评测完成后立即显示分数，不等待大模型点评。
+			auto* r = reinterpret_cast<EvalScoreResult*>(lp);
+			if (r)
+			{
+				HandleEvalScore(hwnd, *r);
+				delete r;
+			}
+			return TRUE;
+		}
+		case WM_APP_EVAL_FEEDBACK: {
+			auto* s = reinterpret_cast<std::wstring*>(lp);
+			if (s)
+			{
+				HandleEvalFeedback(hwnd, *s);
+				delete s;
 			}
 			EndProcessing(hwnd);
 			return TRUE;
