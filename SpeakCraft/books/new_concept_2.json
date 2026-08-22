@@ -1,0 +1,26 @@
+﻿[
+  {
+    "book": 2,
+    "lesson": 1,
+    "sentences": [
+      "Last week I went to the theatre.",
+      "I had a very good seat.",
+      "The play was very interesting.",
+      "I did not enjoy it.",
+      "A young man and a young woman were sitting behind me.",
+      "They were talking loudly."
+    ]
+  },
+  {
+    "book": 2,
+    "lesson": 2,
+    "sentences": [
+      "It was Sunday.",
+      "I never get up early on Sundays.",
+      "I sometimes stay in bed until lunchtime.",
+      "Last Sunday I got up very late.",
+      "I looked out of the window.",
+      "It was dark outside."
+    ]
+  }
+]

@@ -1,0 +1,45 @@
+﻿[
+  {
+    "book": 1,
+    "lesson": 1,
+    "sentences": [
+      "Excuse me!",
+      "Yes?",
+      "Is this your handbag?",
+      "Pardon?",
+      "Is this your handbag?",
+      "Yes, it is.",
+      "Thank you very much."
+    ]
+  },
+  {
+    "book": 1,
+    "lesson": 2,
+    "sentences": [
+      "Is this your coat?",
+      "Is this your dress?",
+      "Is this your skirt?",
+      "Is this your shirt?",
+      "Is this your car?",
+      "Is this your house?"
+    ]
+  },
+  {
+    "book": 1,
+    "lesson": 3,
+    "sentences": [
+      "My coat and my umbrella please.",
+      "Here is my ticket.",
+      "Thank you, sir.",
+      "Number five.",
+      "Here's your umbrella and your coat.",
+      "This is not my umbrella.",
+      "Sorry, sir.",
+      "Is this your umbrella?",
+      "No, it isn't.",
+      "Is this it?",
+      "Yes, it is.",
+      "Thank you very much."
+    ]
+  }
+]

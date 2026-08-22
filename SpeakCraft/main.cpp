@@ -1,0 +1,731 @@
+﻿// ============================================================================
+// SpeakCraft - Windows C++ 英语口语AI练习助手
+// 纯 Win32 API + RC 资源，无 MFC/Qt/Electron，无第三方 DLL 依赖
+// ============================================================================
+
+#include <windows.h>
+#include <commctrl.h>
+#include <sapi.h>
+
+#include <cstdlib>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+#include "resource.h"
+#include "audio_wasapi.h"
+#include "base64.h"
+#include "book_json.h"
+#include "config_ini.h"
+#include "eval_api.h"
+#include "json.hpp"
+#include "llm_api.h"
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(linker,"\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+namespace {
+
+constexpr UINT WM_APP_STATUS = WM_APP + 1;
+constexpr UINT WM_APP_EVAL_RESULT = WM_APP + 2;
+constexpr UINT WM_APP_CHAT_RESULT = WM_APP + 3;
+constexpr UINT_PTR kRecordPollTimer = 1;
+
+HINSTANCE g_hInst = nullptr;
+
+BookManager g_books;
+EvalConfig g_eval;
+LlmConfig g_llm;
+Limits g_limits;
+WasapiRecorder g_recorder;
+
+int g_currentBook = 0;
+int g_currentLesson = 0;
+size_t g_sentenceIndex = 0;
+bool g_freeMode = false;
+bool g_processing = false;
+
+ISpVoice* g_pVoice = nullptr;
+
+INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+// SAPI 语音对象 CLSID（避免额外依赖 sapi.lib 中的 GUID 符号）
+const CLSID kCLSID_SpVoice = {0x96749377, 0x3391, 0x11D2,
+                              {0x9E, 0xE3, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96}};
+
+// ---- 结果结构（后台线程 -> UI 线程） --------------------------------------
+
+struct EvalFlowResult {
+    bool ok = false;
+    std::wstring error;
+    double total = 0.0;
+    double acc = 0.0;
+    double flu = 0.0;
+    double comp = 0.0;
+    std::wstring wordsText;
+    std::wstring feedback;
+};
+
+struct ChatFlowResult {
+    bool ok = false;
+    std::wstring error;
+    std::wstring feedback;
+};
+
+struct ProcessParams {
+    HWND hwnd = nullptr;
+    std::vector<uint8_t> wav;
+    std::wstring refText;
+    bool freeMode = false;
+};
+
+// ---- 小工具函数 -----------------------------------------------------------
+
+void SetStatus(HWND hwnd, const std::wstring& text) {
+    SetDlgItemTextW(hwnd, IDC_STATUS_STATIC, text.c_str());
+}
+
+void UpdateUsage(HWND hwnd) {
+    SetDlgItemTextW(hwnd, IDC_USAGE_STATIC, GetUsageText(g_limits).c_str());
+}
+
+int GetSelectedBook(HWND hwnd) {
+    LRESULT idx = SendDlgItemMessageW(hwnd, IDC_BOOK_COMBO, CB_GETCURSEL, 0, 0);
+    if (idx == CB_ERR) return 0;
+    return static_cast<int>(SendDlgItemMessageW(hwnd, IDC_BOOK_COMBO, CB_GETITEMDATA, idx, 0));
+}
+
+int GetSelectedLesson(HWND hwnd) {
+    LRESULT idx = SendDlgItemMessageW(hwnd, IDC_LESSON_COMBO, CB_GETCURSEL, 0, 0);
+    if (idx == CB_ERR) return 0;
+    return static_cast<int>(SendDlgItemMessageW(hwnd, IDC_LESSON_COMBO, CB_GETITEMDATA, idx, 0));
+}
+
+void ShowCurrentSentence(HWND hwnd) {
+    std::wstring sentence;
+    if (g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, sentence)) {
+        SetDlgItemTextW(hwnd, IDC_SENTENCE_STATIC, sentence.c_str());
+    } else {
+        SetDlgItemTextW(hwnd, IDC_SENTENCE_STATIC, L"（本课暂无句子）");
+    }
+}
+
+void SpeakSentence(const std::wstring& text) {
+    if (text.empty()) return;
+    if (!g_pVoice) {
+        ::CoCreateInstance(kCLSID_SpVoice, nullptr, CLSCTX_ALL,
+                           __uuidof(ISpVoice), reinterpret_cast<void**>(&g_pVoice));
+    }
+    if (g_pVoice) {
+        g_pVoice->Speak(text.c_str(), SPF_ASYNC | SPF_PURGEBEFORESPEAK, nullptr);
+    }
+}
+
+// ---- 教材导航 -------------------------------------------------------------
+
+void PopulateLessons(HWND hwnd) {
+    HWND cb = GetDlgItem(hwnd, IDC_LESSON_COMBO);
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    for (int lesson : g_books.LessonNumbersForBook(g_currentBook)) {
+        std::wstring label = L"第" + std::to_wstring(lesson) + L"课";
+        LRESULT idx = SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        SendMessageW(cb, CB_SETITEMDATA, idx, (LPARAM)lesson);
+    }
+    SendMessageW(cb, CB_SETCURSEL, 0, 0);
+}
+
+void OnBookChanged(HWND hwnd) {
+    g_currentBook = GetSelectedBook(hwnd);
+    PopulateLessons(hwnd);
+    g_currentLesson = GetSelectedLesson(hwnd);
+    g_sentenceIndex = 0;
+    ShowCurrentSentence(hwnd);
+}
+
+void OnLessonChanged(HWND hwnd) {
+    g_currentLesson = GetSelectedLesson(hwnd);
+    g_sentenceIndex = 0;
+    ShowCurrentSentence(hwnd);
+}
+
+void Navigate(HWND hwnd, int delta) {
+    size_t count = g_books.SentenceCount(g_currentBook, g_currentLesson);
+    if (count == 0) return;
+    if (delta < 0) {
+        g_sentenceIndex = (g_sentenceIndex == 0) ? (count - 1) : (g_sentenceIndex - 1);
+    } else {
+        g_sentenceIndex = (g_sentenceIndex + 1) % count;
+    }
+    ShowCurrentSentence(hwnd);
+}
+
+void NavigateRandom(HWND hwnd) {
+    size_t count = g_books.SentenceCount(g_currentBook, g_currentLesson);
+    if (count == 0) return;
+    g_sentenceIndex = static_cast<size_t>(std::rand()) % count;
+    ShowCurrentSentence(hwnd);
+}
+
+// ---- TTS ------------------------------------------------------------------
+
+void OnPlayClicked(HWND hwnd) {
+    std::wstring sentence;
+    if (g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, sentence)) {
+        SpeakSentence(sentence);
+        SetStatus(hwnd, L"正在朗读示范…");
+    }
+}
+
+// ---- 后台处理 -------------------------------------------------------------
+
+std::wstring BuildPrompt(const std::wstring& refText, const std::string& evalJson) {
+    std::wstring json = nlohmann::utf8_to_wide(evalJson);
+    return L"你是专业新概念英语口语老师。\n"
+           L"标准练习句子：【" + refText + L"】\n"
+           L"用户口语评测数据JSON：【" + json + L"】\n"
+           L"请输出：\n"
+           L"1. 本次口语整体评分与简短总结\n"
+           L"2. 精准指出错读、漏读、重读问题\n"
+           L"3. 发音、连读、语调改进建议\n"
+           L"4. 给出更地道的口语表达版本\n"
+           L"5. 输出下一句新概念练习句子\n"
+           L"输出简洁、适合英语口语学习，不要废话。";
+}
+
+std::wstring BuildWordsText(const EvalResult& er) {
+    if (er.words.empty()) return L"（无逐词数据）";
+    std::wstring s;
+    for (size_t i = 0; i < er.words.size() && i < 24; ++i) {
+        const EvalWord& w = er.words[i];
+        const wchar_t* tag = L"";
+        if (w.matchTag == 0) tag = L"正确";
+        else if (w.matchTag == 1) tag = L"漏读";
+        else if (w.matchTag == 2) tag = L"错读";
+        wchar_t buf[128] = {};
+        _snwprintf_s(buf, _TRUNCATE, L"%s(%.0f·%s)  ", w.word.c_str(), w.accuracy, tag);
+        s += buf;
+    }
+    return s;
+}
+
+void PostStatus(HWND hwnd, const std::wstring& text) {
+    PostMessageW(hwnd, WM_APP_STATUS, 0, (LPARAM) new std::wstring(text));
+}
+
+DWORD WINAPI ProcessThread(LPVOID lp) {
+    auto* p = static_cast<ProcessParams*>(lp);
+
+    if (p->freeMode) {
+        // 副模式：自由口语对话（多模态音频，手动开启，默认关闭）
+        if (!TryConsumeLlm()) {
+            PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
+                         (LPARAM) new ChatFlowResult{false, L"今日大模型调用次数已达上限，请明天再试。", L""});
+            delete p;
+            return 0;
+        }
+        PostStatus(p->hwnd, L"正在调用多模态大模型进行口语对话…");
+        std::string b64 = base64::encode(std::string(
+            reinterpret_cast<const char*>(p->wav.data()), p->wav.size()));
+        std::wstring prompt = L"你是英语口语陪练老师。请针对用户刚才说的英语内容进行："
+                              L"纠音、语法纠错、更地道表达建议，并用简短自然的方式继续对话。"
+                              L"请先用中文给出简洁点评，再给出英文回复。";
+        LlmResult r = AskAudio(g_llm, prompt, b64);
+        if (r.success) {
+            PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
+                         (LPARAM) new ChatFlowResult{true, L"", r.content});
+        } else {
+            PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
+                         (LPARAM) new ChatFlowResult{false, r.error, L""});
+        }
+        delete p;
+        return 0;
+    }
+
+    // 主模式：课文跟读（评测 API + 纯文本大模型点评，极低成本）
+    if (!TryConsumeEval()) {
+        PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
+                     (LPARAM) new EvalFlowResult{false, L"今日口语评测次数已达上限，请明天再试或到设置中调高上限。"});
+        delete p;
+        return 0;
+    }
+
+    PostStatus(p->hwnd, L"正在调用口语评测接口…");
+    EvalResult er = EvaluateSpeech(g_eval, p->refText, p->wav);
+    if (!er.success) {
+        PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
+                     (LPARAM) new EvalFlowResult{false, er.error});
+        delete p;
+        return 0;
+    }
+
+    PostStatus(p->hwnd, L"评测完成，正在生成 AI 教学点评…");
+    std::wstring wordsText = BuildWordsText(er);
+    std::wstring feedback;
+
+    if (!TryConsumeLlm()) {
+        feedback = L"（今日大模型调用次数已达上限，无法生成本次点评，请查看评分。）";
+    } else {
+        LlmResult lr = AskText(g_llm, BuildPrompt(p->refText, er.rawJson));
+        feedback = lr.success ? lr.content : (L"AI 点评失败：" + lr.error);
+    }
+
+    auto* res = new EvalFlowResult();
+    res->ok = true;
+    res->total = er.totalScore;
+    res->acc = er.accuracy;
+    res->flu = er.fluency;
+    res->comp = er.completeness;
+    res->wordsText = std::move(wordsText);
+    res->feedback = std::move(feedback);
+    PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM)res);
+
+    delete p;
+    return 0;
+}
+
+void StartProcessing(HWND hwnd, std::vector<uint8_t> wav) {
+    g_processing = true;
+    EnableWindow(GetDlgItem(hwnd, IDC_RECORD_BUTTON), FALSE);
+    EnableWindow(GetDlgItem(hwnd, IDC_MODE_CHECK), FALSE);
+    EnableWindow(GetDlgItem(hwnd, IDC_SETTINGS_BUTTON), FALSE);
+    EnableWindow(GetDlgItem(hwnd, IDC_BOOK_COMBO), FALSE);
+    EnableWindow(GetDlgItem(hwnd, IDC_LESSON_COMBO), FALSE);
+    SetStatus(hwnd, L"处理中…");
+
+    auto* p = new ProcessParams();
+    p->hwnd = hwnd;
+    p->wav = std::move(wav);
+    p->freeMode = g_freeMode;
+    if (!g_freeMode) {
+        g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, p->refText);
+    }
+
+    HANDLE hThread = CreateThread(nullptr, 0, ProcessThread, p, 0, nullptr);
+    if (hThread) CloseHandle(hThread);
+}
+
+void EndProcessing(HWND hwnd) {
+    g_processing = false;
+    SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"开始录音 (最长15秒)");
+    EnableWindow(GetDlgItem(hwnd, IDC_RECORD_BUTTON), TRUE);
+    EnableWindow(GetDlgItem(hwnd, IDC_MODE_CHECK), TRUE);
+    EnableWindow(GetDlgItem(hwnd, IDC_SETTINGS_BUTTON), TRUE);
+    EnableWindow(GetDlgItem(hwnd, IDC_BOOK_COMBO), TRUE);
+    EnableWindow(GetDlgItem(hwnd, IDC_LESSON_COMBO), TRUE);
+}
+
+// ---- 录音按钮 -------------------------------------------------------------
+
+void FinalizeRecording(HWND hwnd) {
+    KillTimer(hwnd, kRecordPollTimer);
+    SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"开始录音 (最长15秒)");
+    EnableWindow(GetDlgItem(hwnd, IDC_RECORD_BUTTON), TRUE);
+
+    std::vector<uint8_t> wav = g_recorder.WavData();
+    if (wav.size() <= 44) {
+        std::wstring err = g_recorder.LastError();
+        if (!err.empty()) {
+            MessageBoxW(hwnd, err.c_str(), L"录音失败", MB_ICONWARNING);
+            SetStatus(hwnd, L"录音失败，请按提示检查麦克风设置。");
+        } else {
+            SetStatus(hwnd, L"未录到有效音频，请重试。");
+        }
+        return;
+    }
+    StartProcessing(hwnd, std::move(wav));
+}
+
+void OnRecordClicked(HWND hwnd) {
+    if (g_processing) return;
+
+    if (!g_recorder.IsRecording()) {
+        if (!g_recorder.Start(15)) {
+            MessageBoxW(hwnd, g_recorder.LastError().c_str(), L"录音失败", MB_ICONERROR);
+            return;
+        }
+        SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"停止录音");
+        SetStatus(hwnd, L"录音中… 最长15秒，再次点击结束。");
+        // 启动轮询定时器：录音线程结束（手动停止或15秒自动停止）后自动收尾
+        SetTimer(hwnd, kRecordPollTimer, 100, nullptr);
+    } else {
+        // 停止录音：立即置停止信号，不阻塞 UI 线程。
+        // 轮询定时器会在录音线程真正退出后调用 FinalizeRecording。
+        g_recorder.Stop();
+        SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"正在停止…");
+        EnableWindow(GetDlgItem(hwnd, IDC_RECORD_BUTTON), FALSE);
+        SetStatus(hwnd, L"正在停止录音并生成音频…");
+        UpdateWindow(hwnd);
+    }
+}
+
+// ---- 主窗口 ---------------------------------------------------------------
+
+void OnInitMain(HWND hwnd) {
+    HICON hIcon = LoadIconW(g_hInst, MAKEINTRESOURCEW(IDI_APP));
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hIcon);
+
+    HWND cbBook = GetDlgItem(hwnd, IDC_BOOK_COMBO);
+    SendMessageW(cbBook, CB_RESETCONTENT, 0, 0);
+    for (int book : g_books.BookNumbers()) {
+        std::wstring label = L"第" + std::to_wstring(book) + L"册";
+        LRESULT idx = SendMessageW(cbBook, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        SendMessageW(cbBook, CB_SETITEMDATA, idx, (LPARAM)book);
+    }
+    SendMessageW(cbBook, CB_SETCURSEL, 0, 0);
+
+    CheckDlgButton(hwnd, IDC_MODE_CHECK, g_freeMode ? BST_CHECKED : BST_UNCHECKED);
+    SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"AI 教学点评将显示在这里。");
+    UpdateUsage(hwnd);
+
+    OnBookChanged(hwnd);
+    size_t loadedLessons = g_books.Lessons().size();
+    std::wstring ready = L"已加载 " + std::to_wstring(loadedLessons) +
+                         L" 课。点击“开始录音”跟读，或勾选“自由对话”后自由口语练习。";
+    SetStatus(hwnd, ready.c_str());
+}
+
+void HandleEvalResult(HWND hwnd, const EvalFlowResult& r) {
+    if (!r.ok) {
+        MessageBoxW(hwnd, r.error.c_str(), L"评测失败", MB_ICONWARNING);
+        SetStatus(hwnd, L"评测失败，请检查密钥/网络后重试。");
+        return;
+    }
+    wchar_t buf[64] = {};
+    _snwprintf_s(buf, _TRUNCATE, L"总分：%.1f", r.total);
+    SetDlgItemTextW(hwnd, IDC_SCORE_STATIC, buf);
+    _snwprintf_s(buf, _TRUNCATE, L"准确度：%.1f", r.acc);
+    SetDlgItemTextW(hwnd, IDC_ACCURACY_STATIC, buf);
+    _snwprintf_s(buf, _TRUNCATE, L"流利度：%.1f", r.flu);
+    SetDlgItemTextW(hwnd, IDC_FLUENCY_STATIC, buf);
+    _snwprintf_s(buf, _TRUNCATE, L"完整度：%.1f", r.comp);
+    SetDlgItemTextW(hwnd, IDC_COMPLETION_STATIC, buf);
+    SetDlgItemTextW(hwnd, IDC_WORDS_STATIC, r.wordsText.c_str());
+    SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, r.feedback.c_str());
+    SetStatus(hwnd, L"完成。点击“朗读示范”可听标准发音。");
+    UpdateUsage(hwnd);
+}
+
+void HandleChatResult(HWND hwnd, const ChatFlowResult& r) {
+    if (!r.ok) {
+        MessageBoxW(hwnd, r.error.c_str(), L"自由对话失败", MB_ICONWARNING);
+        SetStatus(hwnd, L"自由对话失败，请检查模型配置。");
+        return;
+    }
+    SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, r.feedback.c_str());
+    SetStatus(hwnd, L"完成。");
+    UpdateUsage(hwnd);
+}
+
+INT_PTR CALLBACK MainDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_INITDIALOG:
+            OnInitMain(hwnd);
+            return TRUE;
+
+        case WM_TIMER:
+            if (wp == kRecordPollTimer) {
+                // 录音线程已退出（手动停止或15秒自动停止）则收尾
+                if (!g_recorder.IsRecording()) {
+                    FinalizeRecording(hwnd);
+                }
+            }
+            return TRUE;
+
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            int code = HIWORD(wp);
+            if (id == IDC_BOOK_COMBO && code == CBN_SELCHANGE) {
+                OnBookChanged(hwnd);
+            } else if (id == IDC_LESSON_COMBO && code == CBN_SELCHANGE) {
+                OnLessonChanged(hwnd);
+            } else if (id == IDC_PREV_BUTTON) {
+                Navigate(hwnd, -1);
+            } else if (id == IDC_NEXT_BUTTON) {
+                Navigate(hwnd, +1);
+            } else if (id == IDC_RANDOM_BUTTON) {
+                NavigateRandom(hwnd);
+            } else if (id == IDC_RECORD_BUTTON) {
+                OnRecordClicked(hwnd);
+            } else if (id == IDC_PLAY_BUTTON) {
+                OnPlayClicked(hwnd);
+            } else if (id == IDC_MODE_CHECK) {
+                g_freeMode = (IsDlgButtonChecked(hwnd, IDC_MODE_CHECK) == BST_CHECKED);
+                if (g_freeMode) {
+                    SetStatus(hwnd, L"自由对话模式已开启：使用多模态音频，费用较高，请注意用量。");
+                } else {
+                    SetStatus(hwnd, L"已切回课文跟读模式（默认，极低费用）。");
+                }
+            } else if (id == IDC_SETTINGS_BUTTON) {
+                DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_SETTINGS_DIALOG), hwnd,
+                                SettingsDlgProc, 0);
+                UpdateUsage(hwnd);
+            }
+            return TRUE;
+        }
+
+        case WM_APP_STATUS: {
+            auto* s = reinterpret_cast<std::wstring*>(lp);
+            if (s) {
+                SetDlgItemTextW(hwnd, IDC_STATUS_STATIC, s->c_str());
+                delete s;
+            }
+            return TRUE;
+        }
+        case WM_APP_EVAL_RESULT: {
+            auto* r = reinterpret_cast<EvalFlowResult*>(lp);
+            if (r) {
+                HandleEvalResult(hwnd, *r);
+                delete r;
+            }
+            EndProcessing(hwnd);
+            return TRUE;
+        }
+        case WM_APP_CHAT_RESULT: {
+            auto* r = reinterpret_cast<ChatFlowResult*>(lp);
+            if (r) {
+                HandleChatResult(hwnd, *r);
+                delete r;
+            }
+            EndProcessing(hwnd);
+            return TRUE;
+        }
+
+        case WM_CLOSE:
+            KillTimer(hwnd, kRecordPollTimer);
+            if (g_recorder.IsRecording()) {
+                g_recorder.Stop();
+                g_recorder.WaitUntilFinished(5000);
+            }
+            EndDialog(hwnd, 0);
+            return TRUE;
+    }
+    return FALSE;
+}
+
+// ---- 设置对话框 -----------------------------------------------------------
+
+void SaveSettings(HWND hwnd) {
+    wchar_t buf[4096] = {};
+
+    GetDlgItemTextW(hwnd, IDC_EVAL_KEY_EDIT, buf, 4096);
+    g_eval.secretId = buf;
+    GetDlgItemTextW(hwnd, IDC_EVAL_SECRET_EDIT, buf, 4096);
+    g_eval.secretKey = buf;
+    GetDlgItemTextW(hwnd, IDC_EVAL_APPID_EDIT, buf, 4096);
+    g_eval.appId = buf;
+    GetDlgItemTextW(hwnd, IDC_EVAL_ENDPOINT_EDIT, buf, 4096);
+    g_eval.endpoint = buf;
+
+    GetDlgItemTextW(hwnd, IDC_LLM_KEY_EDIT, buf, 4096);
+    g_llm.apiKey = buf;
+    GetDlgItemTextW(hwnd, IDC_LLM_ENDPOINT_EDIT, buf, 4096);
+    g_llm.endpoint = buf;
+    GetDlgItemTextW(hwnd, IDC_LLM_MODEL_EDIT, buf, 4096);
+    g_llm.model = buf;
+
+    LRESULT idx = SendDlgItemMessageW(hwnd, IDC_LLM_MODELTYPE_COMBO, CB_GETCURSEL, 0, 0);
+    if (idx != CB_ERR) {
+        auto data = SendDlgItemMessageW(hwnd, IDC_LLM_MODELTYPE_COMBO, CB_GETITEMDATA, idx, 0);
+        if (data) g_llm.modelType = reinterpret_cast<const wchar_t*>(data);
+    }
+
+    int timeoutSec = GetDlgItemInt(hwnd, IDC_TIMEOUT_EDIT, nullptr, FALSE);
+    if (timeoutSec <= 0) timeoutSec = 30;
+    g_eval.timeoutMs = timeoutSec * 1000;
+    g_llm.timeoutMs = timeoutSec * 1000;
+
+    int evalLimit = GetDlgItemInt(hwnd, IDC_EVAL_LIMIT_EDIT, nullptr, FALSE);
+    int llmLimit = GetDlgItemInt(hwnd, IDC_LLM_LIMIT_EDIT, nullptr, FALSE);
+    if (evalLimit <= 0) evalLimit = 200;
+    if (llmLimit <= 0) llmLimit = 50;
+    g_limits.dailyEvalLimit = evalLimit;
+    g_limits.dailyLlmLimit = llmLimit;
+
+    SaveConfig(g_eval, g_llm, g_limits);
+    MessageBoxW(hwnd, L"设置已保存到 exe 同级目录 SpeakCraft.ini", L"提示", MB_OK);
+    EndDialog(hwnd, 0);
+}
+
+INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_INITDIALOG: {
+            SetDlgItemTextW(hwnd, IDC_EVAL_KEY_EDIT, g_eval.secretId.c_str());
+            SetDlgItemTextW(hwnd, IDC_EVAL_SECRET_EDIT, g_eval.secretKey.c_str());
+            SetDlgItemTextW(hwnd, IDC_EVAL_APPID_EDIT, g_eval.appId.c_str());
+            SetDlgItemTextW(hwnd, IDC_EVAL_ENDPOINT_EDIT, g_eval.endpoint.c_str());
+
+            SetDlgItemTextW(hwnd, IDC_LLM_KEY_EDIT, g_llm.apiKey.c_str());
+            SetDlgItemTextW(hwnd, IDC_LLM_ENDPOINT_EDIT, g_llm.endpoint.c_str());
+            SetDlgItemTextW(hwnd, IDC_LLM_MODEL_EDIT, g_llm.model.c_str());
+
+            HWND cb = GetDlgItem(hwnd, IDC_LLM_MODELTYPE_COMBO);
+            const wchar_t* labels[] = {L"auto (自动检测)", L"text (纯文本)", L"multimodal (多模态)"};
+            const wchar_t* values[] = {L"auto", L"text", L"multimodal"};
+            int sel = 0;
+            for (int i = 0; i < 3; ++i) {
+                LRESULT itemIdx = SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)labels[i]);
+                SendMessageW(cb, CB_SETITEMDATA, itemIdx, (LPARAM)values[i]);
+                if (g_llm.modelType == values[i]) sel = i;
+            }
+            SendMessageW(cb, CB_SETCURSEL, sel, 0);
+
+            SetDlgItemInt(hwnd, IDC_EVAL_LIMIT_EDIT, g_limits.dailyEvalLimit, FALSE);
+            SetDlgItemInt(hwnd, IDC_LLM_LIMIT_EDIT, g_limits.dailyLlmLimit, FALSE);
+            SetDlgItemInt(hwnd, IDC_TIMEOUT_EDIT, g_eval.timeoutMs / 1000, FALSE);
+            SetDlgItemTextW(hwnd, IDC_USAGE_SETTINGS_STATIC, GetUsageText(g_limits).c_str());
+            return TRUE;
+        }
+
+        case WM_COMMAND:
+            if (LOWORD(wp) == IDC_SAVE_BUTTON) {
+                SaveSettings(hwnd);
+            } else if (LOWORD(wp) == IDC_CANCEL_BUTTON) {
+                EndDialog(hwnd, 0);
+            }
+            return TRUE;
+    }
+    return FALSE;
+}
+
+// ---- 教材目录搜索（兼容多种运行位置） --------------------------------------
+
+std::wstring GetCurrentDir() {
+    wchar_t cwd[MAX_PATH] = {};
+    ::GetCurrentDirectoryW(MAX_PATH, cwd);
+    return cwd;
+}
+
+std::wstring JoinPath(const std::wstring& dir, const wchar_t* sub) {
+    std::wstring path = dir;
+    if (!path.empty() && path.back() != L'\\') path += L'\\';
+    path += sub;
+    return path;
+}
+
+std::wstring ParentDir(const std::wstring& dir) {
+    std::wstring path = dir;
+    while (!path.empty() && path.back() == L'\\') path.pop_back();
+    size_t pos = path.find_last_of(L'\\');
+    if (pos == std::wstring::npos) return L"";
+    if (pos == 2 && path.size() > 2 && path[1] == L':') return path.substr(0, 3); // 盘符根目录
+    return path.substr(0, pos);
+}
+
+bool DirHasJson(const std::wstring& dir) {
+    std::wstring pattern = JoinPath(dir, L"*.json");
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = ::FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            found = true;
+            break;
+        }
+    } while (::FindNextFileW(hFind, &fd));
+    ::FindClose(hFind);
+    return found;
+}
+
+std::vector<std::wstring> BuildBookCandidates() {
+    std::vector<std::wstring> candidates;
+    auto addUnique = [&](const std::wstring& dir) {
+        if (dir.empty()) return;
+        for (const auto& d : candidates) {
+            if (d == dir) return;
+        }
+        candidates.push_back(dir);
+    };
+
+    std::wstring exeDir = GetExeDir();
+    std::wstring cwd = GetCurrentDir();
+
+    // 1. exe 同级 /books（发布形态）
+    addUnique(JoinPath(exeDir, L"books"));
+    // 2. 当前工作目录 /books（VS 调试形态）
+    addUnique(JoinPath(cwd, L"books"));
+
+    // 3. exe 向上回溯若干级（x64\Debug -> 项目目录）
+    std::wstring up = exeDir;
+    for (int i = 0; i < 5; ++i) {
+        up = ParentDir(up);
+        if (up.empty()) break;
+        addUnique(JoinPath(up, L"books"));
+    }
+
+    // 4. 工作目录向上回溯若干级
+    up = cwd;
+    for (int i = 0; i < 5; ++i) {
+        up = ParentDir(up);
+        if (up.empty()) break;
+        addUnique(JoinPath(up, L"books"));
+    }
+
+    // 5. exe 目录与工作目录本身（允许 json 直接平铺）
+    addUnique(exeDir);
+    addUnique(cwd);
+    return candidates;
+}
+
+std::wstring TryLoadBooks() {
+    std::wstring foundDir;
+    std::vector<std::wstring> candidates = BuildBookCandidates();
+
+    for (const auto& dir : candidates) {
+        if (!DirHasJson(dir)) continue;
+        if (g_books.LoadFromDirectory(dir)) {
+            foundDir = dir;
+            break;
+        }
+    }
+    return foundDir;
+}
+
+} // namespace
+
+// ---- 程序入口 -------------------------------------------------------------
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+    g_hInst = hInstance;
+    std::srand(static_cast<unsigned>(::GetTickCount()));
+
+    ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    INITCOMMONCONTROLSEX icc = {};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
+    ::InitCommonControlsEx(&icc);
+
+    LoadConfig(g_eval, g_llm, g_limits);
+
+    // 教材路径：自动搜索多个候选目录（exe 同级 /books、VS 调试工作目录、项目目录等）
+    std::wstring loadedDir = TryLoadBooks();
+    (void)loadedDir;
+
+    if (g_books.Lessons().empty()) {
+        std::wstring msg = L"未找到或无法解析教材文件。\n\n";
+        msg += L"程序已尝试搜索以下目录：\n";
+        for (const auto& dir : BuildBookCandidates()) {
+            msg += L"  " + dir + L"\n";
+        }
+        msg += L"\n请将标准 JSON 教材放入以上任一目录的 books 文件夹中，\n"
+               L"例如 books\\new_concept_1.json。\n\n"
+               L"注意：JSON 文件编码必须为 UTF-8（可带 BOM）或 UTF-16。";
+        MessageBoxW(nullptr, msg.c_str(), L"SpeakCraft - 教材加载失败", MB_ICONWARNING);
+    }
+
+    DialogBoxParamW(hInstance, MAKEINTRESOURCEW(IDD_MAIN_DIALOG), nullptr, MainDlgProc, 0);
+
+    if (g_recorder.IsRecording()) {
+        g_recorder.Stop();
+        g_recorder.WaitUntilFinished(5000);
+    }
+    if (g_pVoice) {
+        g_pVoice->Release();
+        g_pVoice = nullptr;
+    }
+    ::CoUninitialize();
+    return 0;
+}

@@ -1,0 +1,19 @@
+﻿[
+  {
+    "book": 100,
+    "lesson": 1,
+    "sentences": [
+      "The importance of reading cannot be overestimated.",
+      "Reading helps us acquire knowledge and broaden our horizons.",
+      "It is never too late to develop a good reading habit."
+    ]
+  },
+  {
+    "book": 100,
+    "lesson": 2,
+    "sentences": [
+      "Nowadays more and more college students choose to take part-time jobs in their spare time.",
+      "Taking a part-time job can help students gain valuable work experience."
+    ]
+  }
+]

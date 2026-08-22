@@ -1,0 +1,18 @@
+﻿[
+  {
+    "book": 200,
+    "lesson": 1,
+    "sentences": [
+      "The graph illustrates changes in the amount of fast food consumed in the UK between 1970 and 1990.",
+      "Overall, the consumption of fish and chips declined over the period, whereas the amount of pizza and hamburgers that were eaten increased."
+    ]
+  },
+  {
+    "book": 200,
+    "lesson": 2,
+    "sentences": [
+      "Some people believe that children should be taught by their parents to be good members of society.",
+      "Others argue that school is the best place for children to learn social responsibility."
+    ]
+  }
+]

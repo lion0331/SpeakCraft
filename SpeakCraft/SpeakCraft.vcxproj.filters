@@ -2,24 +2,103 @@
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="源文件">
-      <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
-      <Extensions>cpp;c;cc;cxx;c++;cppm;ixx;def;odl;idl;hpj;bat;asm;asmx</Extensions>
+      <UniqueIdentifier>{9d8b8c6c-9b24-4c2a-a3e4-55a2c9c8d1a3}</UniqueIdentifier>
+      <Extensions>cpp;c;cc;cxx</Extensions>
     </Filter>
     <Filter Include="头文件">
-      <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
-      <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>
+      <UniqueIdentifier>{f1a85d3f-00d1-4b2b-9c99-7c36bc4b0a52}</UniqueIdentifier>
+      <Extensions>h;hpp;hxx</Extensions>
     </Filter>
     <Filter Include="资源文件">
-      <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
-      <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
+      <UniqueIdentifier>{67a2e9f2-b4fd-4f3e-9a01-25ebdf6e5b01}</UniqueIdentifier>
+      <Extensions>rc;ico</Extensions>
     </Filter>
-    <Filter Include="ICO">
-      <UniqueIdentifier>{415c7f34-b3d6-4c97-8530-1e3f7e4f9bd3}</UniqueIdentifier>
+    <Filter Include="教材">
+      <UniqueIdentifier>{813e154c-5d0f-4628-9a50-7e8fd56fd66e}</UniqueIdentifier>
+      <Extensions>json</Extensions>
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="main.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="audio_wasapi.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="http_winhttp.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="eval_api.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="llm_api.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="book_json.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="config_ini.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="base64.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="resource.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="audio_wasapi.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="http_winhttp.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="eval_api.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="llm_api.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="book_json.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="config_ini.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="base64.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="json.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="resource.rc">
+      <Filter>资源文件</Filter>
+    </ResourceCompile>
     <Image Include="ICO\ShakaFHD.ico">
-      <Filter>ICO</Filter>
+      <Filter>资源文件</Filter>
     </Image>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="books\new_concept_1.json">
+      <Filter>教材</Filter>
+    </None>
+    <None Include="books\new_concept_2.json">
+      <Filter>教材</Filter>
+    </None>
+    <None Include="books\new_concept_3.json">
+      <Filter>教材</Filter>
+    </None>
+    <None Include="books\new_concept_4.json">
+      <Filter>教材</Filter>
+    </None>
+    <None Include="books\cet4_sample.json">
+      <Filter>教材</Filter>
+    </None>
+    <None Include="books\ielts_sample.json">
+      <Filter>教材</Filter>
+    </None>
   </ItemGroup>
 </Project>

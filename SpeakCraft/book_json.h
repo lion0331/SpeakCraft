@@ -1,0 +1,28 @@
+﻿#pragma once
+#include <string>
+#include <vector>
+
+// 教材中的一课
+struct Lesson {
+    int book = 0;
+    int lesson = 0;
+    std::vector<std::wstring> sentences;
+};
+
+// 读取外部 JSON 教材（exe 同级 /books/*.json），绝不打包进 RC
+class BookManager {
+public:
+    bool LoadFromDirectory(const std::wstring& dir);
+
+    const std::vector<Lesson>& Lessons() const { return m_lessons; }
+
+    std::vector<int> BookNumbers() const;
+    std::vector<int> LessonNumbersForBook(int book) const;
+
+    const Lesson* FindLesson(int book, int lesson) const;
+    bool GetSentence(int book, int lesson, size_t index, std::wstring& out) const;
+    size_t SentenceCount(int book, int lesson) const;
+
+private:
+    std::vector<Lesson> m_lessons;
+};
