@@ -252,7 +252,7 @@ DWORD WINAPI ProcessThread(LPVOID lp) {
     }
 
     PostStatus(p->hwnd, L"正在调用口语评测接口…");
-    EvalResult er = EvaluateSpeech(g_eval, p->refText, p->wav);
+    EvalResult er = EvaluateSpeech(g_eval, g_eval.appId, p->refText, p->wav);
     if (!er.success) {
         PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
                      (LPARAM) new EvalFlowResult{false, er.error});
@@ -569,6 +569,7 @@ INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetDlgItemTextW(hwnd, IDC_EVAL_SECRET_EDIT, g_eval.secretKey.c_str());
             SetDlgItemTextW(hwnd, IDC_EVAL_APPID_EDIT, g_eval.appId.c_str());
             SetDlgItemTextW(hwnd, IDC_EVAL_ENDPOINT_EDIT, g_eval.endpoint.c_str());
+
 
             SetDlgItemTextW(hwnd, IDC_LLM_KEY_EDIT, g_llm.apiKey.c_str());
             SetDlgItemTextW(hwnd, IDC_LLM_ENDPOINT_EDIT, g_llm.endpoint.c_str());
