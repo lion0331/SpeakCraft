@@ -75,7 +75,7 @@ std::wstring GetIniPath() {
 }
 
 void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
-    eval.provider = GetIniString(L"eval", L"provider", L"tencent");
+    eval.provider = GetIniString(L"eval", L"provider", L"tencent_soen");
     eval.secretId = GetIniString(L"eval", L"secret_id", L"");
     eval.secretKey = GetIniString(L"eval", L"secret_key", L"");
     eval.endpoint = GetIniString(L"eval", L"endpoint", L"soe.tencentcloudapi.com");
@@ -83,12 +83,15 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
     eval.version = GetIniString(L"eval", L"version", L"2018-07-24");
     eval.region = GetIniString(L"eval", L"region", L"ap-guangzhou");
     eval.timeoutMs = GetIniInt(L"eval", L"timeout_ms", 15000);
+    if (eval.timeoutMs < 1000) eval.timeoutMs = 15000;
+    if (eval.timeoutMs > 300000) eval.timeoutMs = 300000;
 
     // 修正历史版本可能写入的错误域名，避免 404
     if (eval.endpoint.find(L"soe.cloud.tencent.com") != std::wstring::npos ||
         eval.endpoint.find(L"soe.api.qcloud.com") != std::wstring::npos) {
         eval.endpoint = L"soe.tencentcloudapi.com";
     }
+    if (eval.provider == L"tencent") eval.provider = L"tencent_soen";
     if (eval.region.empty()) eval.region = L"ap-guangzhou";
 
     llm.apiKey = GetIniString(L"llm", L"api_key", L"");
@@ -97,9 +100,13 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
     llm.model = GetIniString(L"llm", L"model", L"qwen-omni-flash");
     llm.modelType = GetIniString(L"llm", L"model_type", L"auto");
     llm.timeoutMs = GetIniInt(L"llm", L"timeout_ms", 30000);
+    if (llm.timeoutMs < 1000) llm.timeoutMs = 30000;
+    if (llm.timeoutMs > 300000) llm.timeoutMs = 300000;
 
     limits.dailyEvalLimit = GetIniInt(L"limits", L"daily_eval_limit", 200);
     limits.dailyLlmLimit = GetIniInt(L"limits", L"daily_llm_limit", 50);
+    if (limits.dailyEvalLimit <= 0) limits.dailyEvalLimit = 200;
+    if (limits.dailyLlmLimit <= 0) limits.dailyLlmLimit = 50;
 
     ResetUsageIfNeeded();
 }
@@ -127,6 +134,7 @@ void SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
 bool TryConsumeEval() {
     ResetUsageIfNeeded();
     int limit = GetIniInt(L"limits", L"daily_eval_limit", 200);
+    if (limit <= 0) limit = 200;
     int used = GetIniInt(L"usage", L"eval_count", 0);
     if (used >= limit) return false;
     SetIniInt(L"usage", L"eval_count", used + 1);
@@ -136,6 +144,7 @@ bool TryConsumeEval() {
 bool TryConsumeLlm() {
     ResetUsageIfNeeded();
     int limit = GetIniInt(L"limits", L"daily_llm_limit", 50);
+    if (limit <= 0) limit = 50;
     int used = GetIniInt(L"usage", L"llm_count", 0);
     if (used >= limit) return false;
     SetIniInt(L"usage", L"llm_count", used + 1);

@@ -1,16 +1,16 @@
 ﻿#pragma once
 #include <string>
 
-// 口语评测接口配置（默认腾讯智聆SOEN新版，可替换为其他兼容服务商）
+// 口语评测接口配置（默认腾讯智聆 SOE，可替换为其他兼容服务商）
 struct EvalConfig
 {
     // 服务商标识：ini配置使用 tencent_soen，分发函数匹配该值
     std::wstring provider = L"tencent_soen";
     std::wstring secretId;
     std::wstring secretKey;
-    std::wstring endpoint = L"soe.cloud.tencent.com";
+    std::wstring endpoint = L"soe.tencentcloudapi.com";
     std::wstring appId;
-    std::wstring version = L"2024‑06‑01"; // SOEN新版API版本
+    std::wstring version = L"2018-07-24";
     std::wstring region = L"ap-guangzhou";              // 地域参数（SOEN 必填，默认广州）
     int timeoutMs = 15000;
     // 业务参数放到配置内

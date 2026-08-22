@@ -49,6 +49,7 @@ bool g_processing = false;
 ISpVoice* g_pVoice = nullptr;
 
 INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+void EndProcessing(HWND hwnd);
 
 // SAPI 语音对象 CLSID（避免额外依赖 sapi.lib 中的 GUID 符号）
 const CLSID kCLSID_SpVoice = {0x96749377, 0x3391, 0x11D2,
@@ -302,7 +303,13 @@ void StartProcessing(HWND hwnd, std::vector<uint8_t> wav) {
     }
 
     HANDLE hThread = CreateThread(nullptr, 0, ProcessThread, p, 0, nullptr);
-    if (hThread) CloseHandle(hThread);
+    if (hThread) {
+        CloseHandle(hThread);
+    } else {
+        delete p;
+        EndProcessing(hwnd);
+        SetStatus(hwnd, L"创建后台处理线程失败，请稍后重试。");
+    }
 }
 
 void EndProcessing(HWND hwnd) {
@@ -493,6 +500,10 @@ INT_PTR CALLBACK MainDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_CLOSE:
+            if (g_processing) {
+                MessageBoxW(hwnd, L"后台处理尚未完成，请等待本次评测结束后再关闭。", L"SpeakCraft", MB_ICONINFORMATION);
+                return TRUE;
+            }
             KillTimer(hwnd, kRecordPollTimer);
             if (g_recorder.IsRecording()) {
                 g_recorder.Stop();
@@ -533,6 +544,7 @@ void SaveSettings(HWND hwnd) {
 
     int timeoutSec = GetDlgItemInt(hwnd, IDC_TIMEOUT_EDIT, nullptr, FALSE);
     if (timeoutSec <= 0) timeoutSec = 30;
+    if (timeoutSec > 300) timeoutSec = 300;
     g_eval.timeoutMs = timeoutSec * 1000;
     g_llm.timeoutMs = timeoutSec * 1000;
 
@@ -540,6 +552,8 @@ void SaveSettings(HWND hwnd) {
     int llmLimit = GetDlgItemInt(hwnd, IDC_LLM_LIMIT_EDIT, nullptr, FALSE);
     if (evalLimit <= 0) evalLimit = 200;
     if (llmLimit <= 0) llmLimit = 50;
+    if (evalLimit > 10000) evalLimit = 10000;
+    if (llmLimit > 10000) llmLimit = 10000;
     g_limits.dailyEvalLimit = evalLimit;
     g_limits.dailyLlmLimit = llmLimit;
 

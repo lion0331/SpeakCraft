@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="SpeakCraft/SpeakCraft.vcxproj" />
+  <Project Path="SpeakCraft/SpeakCraft.vcxproj" Id="fe70995d-a09b-4f8f-a9cb-891424910e2c" />
 </Solution>

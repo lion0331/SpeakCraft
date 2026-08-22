@@ -111,18 +111,23 @@ HttpResponse HttpPost(const std::wstring& url,
 
         ::WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
-        // 逐个添加请求头。
-        // Host 头必须用 REPLACE 覆盖 WinHTTP 自动生成的默认 Host，
-        // 确保与签名中使用的小写主机名完全一致。
+        // 逐个添加调用方提供的请求头；Host 由 WinHTTP 根据连接主机生成。
         for (const auto& h : headers) {
             std::wstring oneHeader = Utf8ToWide(h.first + ": " + h.second);
             DWORD flags = (_stricmp(h.first.c_str(), "Host") == 0)
                               ? WINHTTP_ADDREQ_FLAG_REPLACE
                               : WINHTTP_ADDREQ_FLAG_ADD;
-            ::WinHttpAddRequestHeaders(hRequest,
-                                      oneHeader.c_str(),
-                                      static_cast<DWORD>(-1L),
-                                      flags);
+            if (!::WinHttpAddRequestHeaders(hRequest,
+                                            oneHeader.c_str(),
+                                            static_cast<DWORD>(-1L),
+                                            flags)) {
+                result.error = L"WinHttpAddRequestHeaders 失败: " + Utf8ToWide(h.first) +
+                               L", 错误码 " + std::to_wstring(::GetLastError());
+                ::WinHttpCloseHandle(hRequest);
+                ::WinHttpCloseHandle(hConnect);
+                ::WinHttpCloseHandle(hSession);
+                return result;
+            }
         }
 
         BOOL sent = ::WinHttpSendRequest(hRequest,

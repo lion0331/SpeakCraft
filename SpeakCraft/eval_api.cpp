@@ -189,21 +189,21 @@ namespace
         return ToLowerHex(digest, 32);
     }
 
-    std::string HmacSha256Hex(const std::string& key, const std::string& data)
+    std::vector<uint8_t> HmacSha256Bytes(const uint8_t* keyData, size_t keySize, const std::string& data)
     {
         uint8_t keyBlock[64] = {};
 
-        if (key.size() > 64)
+        if (keySize > 64)
         {
             Sha256 ctx;
-            ctx.Update(reinterpret_cast<const uint8_t*>(key.data()), key.size());
+            ctx.Update(keyData, keySize);
             uint8_t d[32] = {};
             ctx.Final(d);
             std::memcpy(keyBlock, d, 32);
         }
         else
         {
-            std::memcpy(keyBlock, key.data(), key.size());
+            std::memcpy(keyBlock, keyData, keySize);
         }
 
         uint8_t ipad[64] = {}, opad[64] = {};
@@ -225,7 +225,17 @@ namespace
         uint8_t outerDigest[32] = {};
         outer.Final(outerDigest);
 
-        return ToLowerHex(outerDigest, 32);
+        return std::vector<uint8_t>(outerDigest, outerDigest + 32);
+    }
+
+    std::vector<uint8_t> HmacSha256Bytes(const std::string& key, const std::string& data)
+    {
+        return HmacSha256Bytes(reinterpret_cast<const uint8_t*>(key.data()), key.size(), data);
+    }
+
+    std::vector<uint8_t> HmacSha256Bytes(const std::vector<uint8_t>& key, const std::string& data)
+    {
+        return HmacSha256Bytes(key.data(), key.size(), data);
     }
 
     // ---- 通用小工具 ------------------------------------------------------------
@@ -331,18 +341,6 @@ namespace
         const std::string userVoiceData = base64::encode(std::string(
             reinterpret_cast<const char*>(wavData.data()), wavData.size()));
 
-        nlohmann::json reqBody;
-        reqBody["SeqId"] = 1;
-        reqBody["IsEnd"] = 1;
-        reqBody["VoiceFileType"] = 2;          // WAV文件填2
-        reqBody["VoiceEncodeType"] = 1;
-        reqBody["UserVoiceData"] = userVoiceData;
-        reqBody["SessionId"] = sessionId;
-        reqBody["RefText"] = strconv::WideToUtf8(refText);
-        reqBody["EvalMode"] = cfg.evalMode;
-        reqBody["ScoreCoeff"] = 1.0;           // 修复：API 要求 float，用 1.0 而非 1
-        reqBody["ServerEngineType"] = cfg.serverEngineType;
-
         // ========== 直接手写JSON字符串，绕开所有序列化API缺失 ==========
         std::string refTextUtf8 = strconv::WideToUtf8(refText);
         std::string body = "{"
@@ -351,8 +349,8 @@ namespace
             "\"VoiceFileType\":2,"
             "\"VoiceEncodeType\":1,"
             "\"UserVoiceData\":\"" + userVoiceData + "\","
-            "\"SessionId\":\"" + sessionId + "\","
-            "\"RefText\":\"" + refTextUtf8 + "\","
+            "\"SessionId\":\"" + nlohmann::json::escape(sessionId) + "\","
+            "\"RefText\":\"" + nlohmann::json::escape(refTextUtf8) + "\","
             "\"EvalMode\":" + std::to_string(cfg.evalMode) + ","
             "\"ScoreCoeff\":1.0,"
             "\"ServerEngineType\":" + std::to_string(cfg.serverEngineType) +
@@ -383,10 +381,11 @@ namespace
             credentialScope + "\n" +
             Sha256Hex(canonicalRequest);
 
-        const std::string secretDate = HmacSha256Hex("TC3" + secretKey, date);
-        const std::string secretService = HmacSha256Hex(secretDate, service);
-        const std::string secretSigning = HmacSha256Hex(secretService, "tc3_request");
-        const std::string signature = HmacSha256Hex(secretSigning, stringToSign);
+        const std::vector<uint8_t> secretDate = HmacSha256Bytes("TC3" + secretKey, date);
+        const std::vector<uint8_t> secretService = HmacSha256Bytes(secretDate, service);
+        const std::vector<uint8_t> secretSigning = HmacSha256Bytes(secretService, "tc3_request");
+        const std::vector<uint8_t> signatureBytes = HmacSha256Bytes(secretSigning, stringToSign);
+        const std::string signature = ToLowerHex(signatureBytes.data(), signatureBytes.size());
 
         const std::string authorization =
             "TC3-HMAC-SHA256 Credential=" + secretId + "/" + credentialScope +
@@ -401,9 +400,6 @@ namespace
 
         std::vector<std::pair<std::string, std::string>> headers;
         headers.emplace_back("Content-Type", "application/json; charset=utf-8");
-        // 注意：若 HttpPost 内部已由 WinHTTP 自动设置 Host，此行可能导致重复 Host 头。
-        // 若服务端返回 400 Bad Request，请移除此行并依赖 WinHTTP 自动生成。
-        headers.emplace_back("Host", host);
         headers.emplace_back("X-TC-Action", action);
         headers.emplace_back("X-TC-Version", version);
         headers.emplace_back("X-TC-Timestamp", timestamp);
@@ -526,4 +522,3 @@ namespace
             L"并在 eval_api.cpp 中添加对应实现。";
         return result;
     }
-
