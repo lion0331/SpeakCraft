@@ -1,20 +1,26 @@
 ﻿#pragma once
 #include <string>
 
-// 口语评测接口配置（默认腾讯智聆，可替换为其他兼容服务商）
-struct EvalConfig {
-    std::wstring provider = L"tencent";
+// 口语评测接口配置（默认腾讯智聆SOEN新版，可替换为其他兼容服务商）
+struct EvalConfig
+{
+    // 服务商标识：ini配置使用 tencent_soen，分发函数匹配该值
+    std::wstring provider = L"tencent_soen";
     std::wstring secretId;
     std::wstring secretKey;
-    std::wstring endpoint = L"soe.tencentcloudapi.com"; // 腾讯智聆口语评测接口地址（可含 https://）
+    std::wstring endpoint = L"soe.cloud.tencent.com";
     std::wstring appId;
-    std::wstring version = L"2018-07-24";
-    std::wstring region = L"ap-guangzhou";              // 地域参数（SOE 必填，默认广州）
+    std::wstring version = L"2024‑06‑01"; // SOEN新版API版本
+    std::wstring region = L"ap-guangzhou";              // 地域参数（SOEN 必填，默认广州）
     int timeoutMs = 15000;
+    // 业务参数放到配置内
+    int serverEngineType = 2; // 2=英文(新概念) 1=中文
+    int evalMode = 1;         // 1=句子评测模式
 };
 
 // 大模型接口配置（OpenAI 兼容，自动检测模型类型）
-struct LlmConfig {
+struct LlmConfig
+{
     std::wstring apiKey;
     std::wstring endpoint = L"https://dashscope.aliyuncs.com/compatible-mode/v1";
     std::wstring model = L"qwen-omni-flash";
@@ -22,7 +28,8 @@ struct LlmConfig {
     int timeoutMs = 30000;
 };
 
-struct Limits {
+struct Limits
+{
     int dailyEvalLimit = 200;
     int dailyLlmLimit = 50;
 };
