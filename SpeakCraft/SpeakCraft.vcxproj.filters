@@ -13,5 +13,13 @@
       <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
       <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
     </Filter>
+    <Filter Include="ICO">
+      <UniqueIdentifier>{415c7f34-b3d6-4c97-8530-1e3f7e4f9bd3}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="ICO\ShakaFHD.ico">
+      <Filter>ICO</Filter>
+    </Image>
   </ItemGroup>
 </Project>
