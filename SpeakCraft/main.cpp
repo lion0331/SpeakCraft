@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <sapi.h>
+#include <mmsystem.h>
 
 #include <cstdlib>
 #include <cwchar>
@@ -23,6 +24,7 @@
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "winmm.lib")
 #pragma comment(linker,"\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace
@@ -34,6 +36,8 @@ namespace
 	constexpr UINT WM_APP_SPEECH_DONE = WM_APP + 4;
 	constexpr UINT WM_APP_EVAL_SCORE = WM_APP + 5;
 	constexpr UINT WM_APP_EVAL_FEEDBACK = WM_APP + 6;
+	constexpr UINT WM_APP_RECORD_PLAY_DONE = WM_APP + 7;
+	constexpr UINT WM_APP_RECORD_PLAY_ERROR = WM_APP + 8;
 	constexpr UINT_PTR kRecordPollTimer = 1;
 
 	HINSTANCE g_hInst = nullptr;
@@ -50,12 +54,18 @@ namespace
 	bool g_freeMode = false;
 	bool g_processing = false;
 	bool g_speaking = false;
+	bool g_playingRecording = false;
+	bool g_playStopRequested = false;
+	std::vector<uint8_t> g_lastRecording;
+	HANDLE g_playThread = nullptr;
+	HANDLE g_playStopEvent = nullptr;
 	HWND g_mainHwnd = nullptr;
 
 	ISpVoice* g_pVoice = nullptr;
 
 	INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 	void EndProcessing(HWND hwnd);
+	void StopRecordPlayback(HWND hwnd);
 
 	// SAPI 语音对象 CLSID（避免额外依赖 sapi.lib 中的 GUID 符号）
 	const CLSID kCLSID_SpVoice = { 0x96749377, 0x3391, 0x11D2,
@@ -100,6 +110,12 @@ namespace
 		std::vector<uint8_t> wav;
 		std::wstring refText;
 		bool freeMode = false;
+	};
+
+	struct RecordingPlayParams
+	{
+		HWND hwnd = nullptr;
+		std::vector<uint8_t> wav;
 	};
 
 	// ---- 窗口缩放布局 ---------------------------------------------------------
@@ -238,6 +254,12 @@ namespace
 			return;
 		}
 
+		// 播放示范朗读前，先停止正在播放的当前录音，避免两个声音叠加。
+		if (g_playingRecording)
+		{
+			StopRecordPlayback(g_mainHwnd);
+		}
+
 		g_speaking = true;
 		if (g_mainHwnd)
 		{
@@ -245,6 +267,171 @@ namespace
 			SetStatus(g_mainHwnd, L"正在朗读示范…（再次点击可停止）");
 		}
 		g_pVoice->Speak(text.c_str(), SPF_ASYNC | SPF_PURGEBEFORESPEAK, nullptr);
+	}
+
+	// 停止播放当前录音（内部使用；不修改状态栏文案）。
+	void StopRecordPlayback(HWND hwnd)
+	{
+		if (!g_playingRecording && !g_playThread) return;
+
+		g_playStopRequested = true;
+		if (g_playStopEvent) ::SetEvent(g_playStopEvent);
+
+		if (g_playThread)
+		{
+			::WaitForSingleObject(g_playThread, 3000);
+			::CloseHandle(g_playThread);
+			g_playThread = nullptr;
+		}
+
+		g_playingRecording = false;
+		if (hwnd)
+		{
+			SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
+		}
+	}
+
+	DWORD WINAPI RecordingPlayThread(LPVOID lp)
+	{
+		auto* p = static_cast<RecordingPlayParams*>(lp);
+		HWND hwnd = p->hwnd;
+		std::vector<uint8_t> wav = std::move(p->wav);
+		delete p;
+
+		auto postError = [hwnd](const wchar_t* msg) {
+			PostMessageW(hwnd, WM_APP_RECORD_PLAY_ERROR, 0,
+				reinterpret_cast<LPARAM>(new std::wstring(msg)));
+			};
+
+		if (wav.size() <= 44 ||
+			std::memcmp(wav.data(), "RIFF", 4) != 0 ||
+			std::memcmp(wav.data() + 8, "WAVE", 4) != 0)
+		{
+			postError(L"录音数据无效，无法播放。");
+			return 0;
+		}
+
+		// 本项目录音固定为 16000Hz / 16bit / 单声道 PCM。
+		WAVEFORMATEX wf = {};
+		wf.wFormatTag = WAVE_FORMAT_PCM;
+		wf.nChannels = 1;
+		wf.nSamplesPerSec = 16000;
+		wf.wBitsPerSample = 16;
+		wf.nBlockAlign = 2;
+		wf.nAvgBytesPerSec = 32000;
+		wf.cbSize = 0;
+
+		HWAVEOUT hWaveOut = nullptr;
+		MMRESULT mmr = ::waveOutOpen(&hWaveOut, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
+		if (mmr != MMSYSERR_NOERROR)
+		{
+			wchar_t buf[96] = {};
+			_snwprintf_s(buf, _TRUNCATE, L"打开音频输出设备失败（错误码 %u）。", mmr);
+			postError(buf);
+			return 0;
+		}
+
+		WAVEHDR hdr = {};
+		hdr.lpData = reinterpret_cast<LPSTR>(wav.data() + 44);
+		hdr.dwBufferLength = static_cast<DWORD>(wav.size() - 44);
+
+		mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
+		if (mmr != MMSYSERR_NOERROR)
+		{
+			::waveOutClose(hWaveOut);
+			wchar_t buf[96] = {};
+			_snwprintf_s(buf, _TRUNCATE, L"准备播放缓冲区失败（错误码 %u）。", mmr);
+			postError(buf);
+			return 0;
+		}
+
+		mmr = ::waveOutWrite(hWaveOut, &hdr, sizeof(hdr));
+		if (mmr != MMSYSERR_NOERROR)
+		{
+			::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
+			::waveOutClose(hWaveOut);
+			wchar_t buf[96] = {};
+			_snwprintf_s(buf, _TRUNCATE, L"播放录音失败（错误码 %u）。", mmr);
+			postError(buf);
+			return 0;
+		}
+
+		// 轮询 WHDR_DONE，同时检查停止事件。避免 CALLBACK_EVENT 的复杂状态机。
+		bool stopped = false;
+		for (;;)
+		{
+			if (::WaitForSingleObject(g_playStopEvent, 20) == WAIT_OBJECT_0)
+			{
+				stopped = true;
+				::waveOutReset(hWaveOut); // 立即归还缓冲区并停止播放
+				break;
+			}
+			if (hdr.dwFlags & WHDR_DONE)
+			{
+				break;
+			}
+		}
+
+		::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
+		::waveOutClose(hWaveOut);
+
+		if (!stopped)
+		{
+			PostMessageW(hwnd, WM_APP_RECORD_PLAY_DONE, 0, 0);
+		}
+		return 0;
+	}
+
+	// 播放当前录音：再次点击停止；播放完成后自动复位按钮。
+	void TogglePlayRecording(HWND hwnd)
+	{
+		if (g_playingRecording)
+		{
+			StopRecordPlayback(hwnd);
+			SetStatus(hwnd, L"已停止播放录音。");
+			return;
+		}
+
+		if (g_lastRecording.size() <= 44)
+		{
+			SetStatus(hwnd, L"暂无可播放的录音，请先录音。");
+			return;
+		}
+
+		// 播放录音前，先停止示范朗读，避免声音叠加。
+		if (g_speaking && g_pVoice)
+		{
+			g_pVoice->Speak(L"", SPF_PURGEBEFORESPEAK | SPF_ASYNC, nullptr);
+			g_speaking = false;
+			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
+		}
+
+		if (!g_playStopEvent)
+		{
+			g_playStopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			if (!g_playStopEvent)
+			{
+				SetStatus(hwnd, L"创建播放控制事件失败。");
+				return;
+			}
+		}
+		::ResetEvent(g_playStopEvent);
+		g_playStopRequested = false;
+
+		auto* p = new RecordingPlayParams();
+		p->hwnd = hwnd;
+		p->wav = g_lastRecording; // 拷贝，避免播放期间被修改。
+		g_playThread = ::CreateThread(nullptr, 0, RecordingPlayThread, p, 0, nullptr);
+		if (!g_playThread)
+		{
+			delete p;
+			SetStatus(hwnd, L"创建播放线程失败。");
+			return;
+		}
+
+		g_playingRecording = true;
+		SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"停止播放");
+		SetStatus(hwnd, L"正在播放当前录音…（再次点击停止）");
 	}
 
 	// ---- 教材导航 -------------------------------------------------------------
@@ -517,6 +704,7 @@ namespace
 		EnableWindow(GetDlgItem(hwnd, IDC_BOOK_COMBO), FALSE);
 		EnableWindow(GetDlgItem(hwnd, IDC_LESSON_COMBO), FALSE);
 		EnableWindow(GetDlgItem(hwnd, IDC_LLM_FEEDBACK_CHECK), FALSE);
+		EnableWindow(GetDlgItem(hwnd, IDC_PLAY_RECORD_BUTTON), FALSE);
 		SetStatus(hwnd, L"处理中…");
 
 		auto* p = new ProcessParams();
@@ -551,6 +739,7 @@ namespace
 		EnableWindow(GetDlgItem(hwnd, IDC_BOOK_COMBO), TRUE);
 		EnableWindow(GetDlgItem(hwnd, IDC_LESSON_COMBO), TRUE);
 		EnableWindow(GetDlgItem(hwnd, IDC_LLM_FEEDBACK_CHECK), TRUE);
+		EnableWindow(GetDlgItem(hwnd, IDC_PLAY_RECORD_BUTTON), !g_lastRecording.empty());
 	}
 
 	// ---- 录音按钮 -------------------------------------------------------------
@@ -576,6 +765,10 @@ namespace
 			}
 			return;
 		}
+
+		// 保存最近一次录音，供“播放录音”使用。
+		g_lastRecording = wav;
+		EnableWindow(GetDlgItem(hwnd, IDC_PLAY_RECORD_BUTTON), TRUE);
 		StartProcessing(hwnd, std::move(wav));
 	}
 
@@ -585,12 +778,19 @@ namespace
 
 		if (!g_recorder.IsRecording())
 		{
+			// 开始新录音前，先停止正在播放的旧录音。
+			if (g_playingRecording)
+			{
+				StopRecordPlayback(hwnd);
+			}
+
 			if (!g_recorder.Start(15))
 			{
 				MessageBoxW(hwnd, g_recorder.LastError().c_str(), L"录音失败", MB_ICONERROR);
 				return;
 			}
 			SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"停止录音");
+			EnableWindow(GetDlgItem(hwnd, IDC_PLAY_RECORD_BUTTON), FALSE);
 			SetStatus(hwnd, L"录音中… 最长15秒，再次点击结束。");
 			// 启动轮询定时器：录音线程结束（手动停止或15秒自动停止）后自动收尾
 			SetTimer(hwnd, kRecordPollTimer, 100, nullptr);
@@ -750,6 +950,10 @@ namespace
 			{
 				OnPlayClicked(hwnd);
 			}
+			else if (id == IDC_PLAY_RECORD_BUTTON)
+			{
+				TogglePlayRecording(hwnd);
+			}
 			else if (id == IDC_MODE_CHECK)
 			{
 				g_freeMode = (IsDlgButtonChecked(hwnd, IDC_MODE_CHECK) == BST_CHECKED);
@@ -799,6 +1003,35 @@ namespace
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
 			if (!g_processing) SetStatus(hwnd, L"完成。点击“朗读示范”可听标准发音。");
 			return TRUE;
+		case WM_APP_RECORD_PLAY_DONE:
+			// 播放自然结束：复位按钮和状态。
+			g_playingRecording = false;
+			if (g_playThread)
+			{
+				::WaitForSingleObject(g_playThread, 3000);
+				::CloseHandle(g_playThread);
+				g_playThread = nullptr;
+			}
+			SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
+			if (!g_playStopRequested) SetStatus(hwnd, L"录音播放完成。");
+			return TRUE;
+		case WM_APP_RECORD_PLAY_ERROR: {
+			auto* s = reinterpret_cast<std::wstring*>(lp);
+			if (s)
+			{
+				g_playingRecording = false;
+				if (g_playThread)
+				{
+					::WaitForSingleObject(g_playThread, 3000);
+					::CloseHandle(g_playThread);
+					g_playThread = nullptr;
+				}
+				SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
+				SetStatus(hwnd, *s);
+				delete s;
+			}
+			return TRUE;
+		}
 		case WM_APP_EVAL_RESULT: {
 			// 评测失败或前置校验失败。
 			auto* r = reinterpret_cast<EvalFlowResult*>(lp);
@@ -849,6 +1082,10 @@ namespace
 				return TRUE;
 			}
 			KillTimer(hwnd, kRecordPollTimer);
+			if (g_playingRecording)
+			{
+				StopRecordPlayback(hwnd);
+			}
 			if (g_pVoice && g_speaking)
 			{
 				g_pVoice->Speak(L"", SPF_PURGEBEFORESPEAK | SPF_ASYNC, nullptr);
@@ -1112,6 +1349,15 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 
 	DialogBoxParamW(hInstance, MAKEINTRESOURCEW(IDD_MAIN_DIALOG), nullptr, MainDlgProc, 0);
 
+	if (g_playingRecording)
+	{
+		StopRecordPlayback(nullptr);
+	}
+	if (g_playStopEvent)
+	{
+		::CloseHandle(g_playStopEvent);
+		g_playStopEvent = nullptr;
+	}
 	if (g_recorder.IsRecording())
 	{
 		g_recorder.Stop();

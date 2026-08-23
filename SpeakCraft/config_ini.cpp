@@ -165,7 +165,7 @@ int GetLlmUsedToday() {
 
 std::wstring GetUsageText(const Limits& limits) {
  wchar_t buf[160] = {};
- _snwprintf_s(buf, _TRUNCATE, L"今日用量 评测 %d/%d · 大模型 %d/%d",
+ _snwprintf_s(buf, _TRUNCATE, L"评测 %d/%d · 大模型 %d/%d",
  GetEvalUsedToday(), limits.dailyEvalLimit,
  GetLlmUsedToday(), limits.dailyLlmLimit);
  return buf;
