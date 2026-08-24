@@ -208,6 +208,11 @@ namespace
 
 	void ShowCurrentSentence(HWND hwnd)
 	{
+		size_t total = g_books.SentenceCount(g_currentBook, g_currentLesson);
+		size_t current = (total == 0) ? 0 : ((g_sentenceIndex < total) ? (g_sentenceIndex + 1) : total);
+		std::wstring progress = L"第 " + std::to_wstring(current) + L" / " + std::to_wstring(total) + L" 句";
+		SetDlgItemTextW(hwnd, IDC_PROGRESS_STATIC, progress.c_str());
+
 		std::wstring sentence;
 		if (g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, sentence))
 		{
