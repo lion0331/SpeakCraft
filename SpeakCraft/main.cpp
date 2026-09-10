@@ -1322,6 +1322,10 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 	(void)nCmdShow;
 
 	g_hInst = hInstance;
+
+	// 在创建任何窗口前声明系统 DPI 感知，避免高分屏下被系统按位图拉伸导致文字模糊。
+	::SetProcessDPIAware();
+
 	std::srand(static_cast<unsigned>(::GetTickCount64()));
 
 	HRESULT hrCom = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
