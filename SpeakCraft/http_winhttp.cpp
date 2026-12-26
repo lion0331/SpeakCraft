@@ -1,7 +1,10 @@
 ﻿#include "http_winhttp.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <cwctype>
 #include <vector>
 
@@ -41,19 +44,29 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
  if (scheme != L"https" && scheme != L"http") return false;
  parts.https = (scheme == L"https");
 
- // 同时兼容 https://host/path、https://host?x=1、https://host#frag 三种写法。
- size_t hostEnd = url.find_first_of(L"/?#", hostStart);
+ // fragment 不参与 HTTP 请求，先截掉；同时兼容 https://host/path、https://host?x=1。
+ std::wstring clean = url;
+ const size_t hashPos = clean.find(L'#', hostStart);
+ if (hashPos != std::wstring::npos) clean.erase(hashPos);
+ const size_t hostEnd = clean.find_first_of(L"/?", hostStart);
  std::wstring hostPort = (hostEnd == std::wstring::npos)
- ? url.substr(hostStart)
- : url.substr(hostStart, hostEnd - hostStart);
+ ? clean.substr(hostStart)
+ : clean.substr(hostStart, hostEnd - hostStart);
  if (hostEnd == std::wstring::npos)
   parts.path = L"/";
- else if (url[hostEnd] == L'?')
-  parts.path = L"/" + url.substr(hostEnd);
- else if (url[hostEnd] == L'#')
-  parts.path = L"/";
+ else if (clean[hostEnd] == L'?')
+  parts.path = L"/" + clean.substr(hostEnd);
  else
-  parts.path = url.substr(hostEnd);
+  parts.path = clean.substr(hostEnd);
+
+ auto parsePort = [](const std::wstring& text, INTERNET_PORT def) -> INTERNET_PORT {
+  if (text.empty()) return def;
+  wchar_t* end = nullptr;
+  errno = 0;
+  const unsigned long value = std::wcstoul(text.c_str(), &end, 10);
+  if (errno != 0 || !end || *end != L'\0' || value == 0 || value > 65535) return def;
+  return static_cast<INTERNET_PORT>(value);
+ };
 
  // 去掉可能存在的 userinfo（user:pass@host），虽然本项目不会用到。
  size_t atPos = hostPort.rfind(L'@');
@@ -66,15 +79,15 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
  parts.host = LowerWide(hostPort.substr(1, close - 1));
  parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
  if (close + 1 < hostPort.size() && hostPort[close + 1] == L':') {
- parts.port = static_cast<INTERNET_PORT>(_wtoi(hostPort.substr(close + 2).c_str()));
- if (parts.port == 0) parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+  parts.port = parsePort(hostPort.substr(close + 2),
+   parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT);
  }
  } else {
  size_t colon = hostPort.rfind(L':');
  if (colon != std::wstring::npos) {
- parts.host = LowerWide(hostPort.substr(0, colon));
- parts.port = static_cast<INTERNET_PORT>(_wtoi(hostPort.substr(colon + 1).c_str()));
- if (parts.port == 0) parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+  parts.host = LowerWide(hostPort.substr(0, colon));
+  parts.port = parsePort(hostPort.substr(colon + 1),
+   parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT);
  } else {
  parts.host = LowerWide(hostPort);
  parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
@@ -109,7 +122,9 @@ HttpResponse HttpPost(const std::wstring& url,
  result = HttpResponse{};
  result.url = url;
 
- DWORD receiveTimeout = (std::max)(timeoutMs, static_cast<DWORD>(120000));
+ // 严格按调用方配置的超时执行（设置页可分别配置评测/大模型超时），异常小值兜底为 30 秒。
+ DWORD effectiveTimeout = timeoutMs >= 1000 ? timeoutMs : 30000;
+ DWORD receiveTimeout = effectiveTimeout;
  HINTERNET hSession = ::WinHttpOpen(L"SpeakCraft/1.0",
  WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
  WINHTTP_NO_PROXY_NAME,
@@ -122,7 +137,7 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
  // 在 session 上也设置超时，WinHttpConnect 的 DNS/连接阶段才会遵守传入的超时。
- ::WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, receiveTimeout);
+ ::WinHttpSetTimeouts(hSession, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
 
  HINTERNET hConnect = ::WinHttpConnect(hSession, parts.host.c_str(), parts.port, 0);
  if (!hConnect) {
@@ -153,7 +168,7 @@ HttpResponse HttpPost(const std::wstring& url,
  // 大模型（尤其多模态）生成过程中可能长时间不返回数据，
  // 若接收超时与整体超时相同，容易在生成阶段触发 12002 (ERROR_WINHTTP_TIMEOUT)。
  // 这里保持解析/连接/发送超时不变，单独放宽接收超时。
- ::WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, receiveTimeout);
+ ::WinHttpSetTimeouts(hRequest, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
 
  // 启用 WinHTTP 自动解压（Win8.1+），防止代理/服务端返回 gzip/deflate 响应时把压缩数据交给 JSON 解析。
  {
@@ -195,6 +210,8 @@ HttpResponse HttpPost(const std::wstring& url,
  if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
+ // 请求已经发出：之后失败服务端可能已经处理并计费，不再重试也不退还本地额度。
+ result.requestMayHaveBeenBilled = true;
 
  BOOL received = ::WinHttpReceiveResponse(hRequest, nullptr);
  if (!received) {
@@ -220,6 +237,8 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
  result.status = status;
+ // 4xx 表示服务端明确拒绝了请求（参数/鉴权/限流），通常不计费；5xx/超时/断开仍按可能计费处理。
+ if (status >= 400 && status < 500) result.requestMayHaveBeenBilled = false;
 
  // 响应体有上限，防止异常服务端返回超大内容耗尽内存。
  DWORD contentLength = 0;

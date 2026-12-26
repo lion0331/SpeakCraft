@@ -12,7 +12,7 @@ struct EvalConfig
  std::wstring appId;
  std::wstring version = L"2018-07-24";
  std::wstring region = L"ap-guangzhou"; // 地域参数（SOEN 必填，默认广州）
- int timeoutMs = 15000;
+ int timeoutMs = 60000;
  // 业务参数放到配置内
  int serverEngineType = 2; // 1=16k_zh 中文标准版；2=16k_en 英文标准版
  int evalMode = 1; // 1=句子评测模式
@@ -25,7 +25,7 @@ struct LlmConfig
  std::wstring endpoint = L"https://dashscope.aliyuncs.com/compatible-mode/v1";
  std::wstring model = L"qwen-omni-flash";
  std::wstring modelType = L"auto"; // auto / text / multimodal
- int timeoutMs = 30000;
+ int timeoutMs = 120000;
  bool feedbackEnabled = true; // 是否在评测后生成 AI 教学点评
 };
 
@@ -59,3 +59,7 @@ void RefundLlm();
 int GetEvalUsedToday();
 int GetLlmUsedToday();
 std::wstring GetUsageText(const Limits& limits);
+
+// 本次 LoadConfig 是否有 dpapi: 密文解密失败（配置可能被复制到其他 Windows 用户/电脑，或密文损坏）。
+// 解密失败的密钥在界面上为空；在用户重新填写前 SaveConfig 不会用空串覆盖原密文。
+bool ConfigHasDecryptFailure();

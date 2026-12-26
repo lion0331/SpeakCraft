@@ -19,14 +19,19 @@ constexpr REFERENCE_TIME kBufferDuration = 10000000;               // 1 秒缓�
 
 WasapiRecorder::~WasapiRecorder() {
     Stop();
-    WaitUntilFinished(5000);
+    // 等待录音线程退出；正常最多几十毫秒。若驱动卡死超过 15 秒，最后兜底结束线程，
+    // 绝不能像旧代码那样超时后直接 CloseHandle 并析构成员，否则线程继续访问 this 会造成释放后使用。
+    if (m_thread) {
+        if (::WaitForSingleObject(m_thread, 15000) != WAIT_OBJECT_0) {
+            ::TerminateThread(m_thread, 1);
+            ::WaitForSingleObject(m_thread, 2000);
+        }
+        ::CloseHandle(m_thread);
+        m_thread = nullptr;
+    }
     if (m_stopEvent) {
         ::CloseHandle(m_stopEvent);
         m_stopEvent = nullptr;
-    }
-    if (m_thread) {
-        ::CloseHandle(m_thread);
-        m_thread = nullptr;
     }
 }
 

@@ -16,6 +16,8 @@ struct EvalWord
 struct EvalResult
 {
     bool success{ false };
+    // 音频是否已经成功发出。发出后服务端可能已经处理/计费，网络超时等失败不应退还本地每日额度。
+    bool mayHaveBeenBilled{ false };
     std::wstring error;
     std::string rawJson;
     double accuracy{ 0.0 };

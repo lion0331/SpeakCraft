@@ -11,6 +11,8 @@ enum class LlmModelKind {
 
 struct LlmResult {
     bool success = false;
+    // 请求是否可能已经被服务端处理并计费（发出后超时/5xx/响应解析失败为 true；本地校验失败或 4xx 为 false）。
+    bool mayHaveBeenBilled = false;
     std::wstring error;
     std::wstring content;
 };

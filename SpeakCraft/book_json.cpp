@@ -136,7 +136,8 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
         for (auto& lesson : parsed) m_lessons.push_back(std::move(lesson));
     }
 
-    std::sort(m_lessons.begin(), m_lessons.end(), [](const Lesson& a, const Lesson& b) {
+    // 用稳定排序保留前面文件名排序决定的文件先后顺序，保证重复 book/lesson 时保留的那一份是确定的。
+ std::stable_sort(m_lessons.begin(), m_lessons.end(), [](const Lesson& a, const Lesson& b) {
         if (a.book != b.book) return a.book < b.book;
         return a.lesson < b.lesson;
     });

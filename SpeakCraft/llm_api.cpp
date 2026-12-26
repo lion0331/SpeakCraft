@@ -136,6 +136,7 @@ std::wstring HttpErrorText(const std::wstring& prefix, const HttpResponse& http)
 
 // 解析 OpenAI 兼容响应；成功返回 true 并写入 content，否则写入 error。
 bool ParseCompletionResponse(const HttpResponse& http, const std::wstring& label, LlmResult& result) {
+ result.mayHaveBeenBilled = http.requestMayHaveBeenBilled;
  if (!http.ok) {
  result.error = label + L"网络请求失败: " + http.error;
  if (!http.url.empty()) result.error += L"\n请求地址: " + http.url;
@@ -151,8 +152,14 @@ bool ParseCompletionResponse(const HttpResponse& http, const std::wstring& label
  // 某些兼容接口会在成功响应中带 "error": null，只有非空 error 才是真错误。
  if (root.contains("error") && !root["error"].is_null()) {
  const nlohmann::json& e = root["error"];
- std::string msg = e.is_object() ? e.value<std::string>("message", "") : std::string();
- if (msg.empty()) msg = "unknown error";
+ std::string msg = "unknown error";
+ if (e.is_object()) {
+  const std::string m = e.value<std::string>("message", "");
+  if (!m.empty()) msg = m;
+ } else if (e.is_string()) {
+  const std::string m = e.get<std::string>();
+  if (!m.empty()) msg = m;
+ }
  result.error = label + L"接口错误: " + nlohmann::utf8_to_wide(msg);
  return false;
  }
@@ -176,8 +183,8 @@ LlmModelKind DetectModelKind(const LlmConfig& cfg) {
 
  std::wstring m = ToLower(cfg.model);
  // 多模态模型常见关键字（补充了 llava / minicpm-o / audio 等常见命名）。
- if (ContainsAny(m, {L"omni", L"audio", L"vision", L"realtime", L"4o", L"gemini",
- L"pixtral", L"vl", L"llava", L"minicpm-o", L"internvl", L"step-audio"})) {
+ if (ContainsAny(m, {L"omni", L"audio", L"vision", L"realtime", L"4o", L"4v", L"gemini",
+ L"pixtral", L"vl", L"llava", L"minicpm-o", L"internvl", L"step-audio", L"qvq", L"molmo", L"video"})) {
  return LlmModelKind::Multimodal;
  }
  return LlmModelKind::Text;

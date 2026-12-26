@@ -4,6 +4,7 @@
 #include <wincrypt.h>
 
 #include <cwchar>
+#include <utility>
 
 #pragma comment(lib, "crypt32.lib")
 
@@ -25,6 +26,34 @@ std::wstring Trim(const std::wstring& s) {
 
 // ---- 本地密钥保护：使用 Windows DPAPI 按当前用户加密，INI 中只保存 dpapi: 前缀的十六进制密文 ----
 // 兼容旧版明文配置：读取时无前缀按明文处理；下次保存设置会自动迁移为密文。
+constexpr DWORD kConfigBufChars = 16384;
+
+bool g_decryptFailedSecretId = false;
+bool g_decryptFailedSecretKey = false;
+bool g_decryptFailedLlmKey = false;
+
+// 跨进程/多实例额度计数锁：避免两个 SpeakCraft 实例同时读改写 INI 导致突破每日上限。
+class ScopedQuotaLock {
+public:
+ ScopedQuotaLock() {
+  m_mutex = ::CreateMutexW(nullptr, FALSE, L"Local\\SpeakCraftQuotaMutex");
+  if (m_mutex) {
+   const DWORD wait = ::WaitForSingleObject(m_mutex, 5000);
+   m_locked = (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED);
+  }
+ }
+ ~ScopedQuotaLock() {
+  if (m_mutex) {
+   if (m_locked) ::ReleaseMutex(m_mutex);
+   ::CloseHandle(m_mutex);
+  }
+ }
+ bool Locked() const { return !m_mutex || m_locked; }
+private:
+ HANDLE m_mutex = nullptr;
+ bool m_locked = false;
+};
+
 std::string WideToUtf8Local(const std::wstring& s) {
  if (s.empty()) return {};
  int len = ::WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
@@ -43,8 +72,9 @@ std::wstring Utf8ToWideLocal(const std::string& s) {
  return out;
 }
 
-std::wstring ProtectSecret(const std::wstring& plain) {
- if (plain.empty()) return L"";
+bool ProtectSecret(const std::wstring& plain, std::wstring& protectedOut) {
+ protectedOut.clear();
+ if (plain.empty()) return true; // 空值允许保存为空，表示清除密钥
  std::string utf8 = WideToUtf8Local(plain);
  DATA_BLOB inBlob = {};
  inBlob.pbData = reinterpret_cast<BYTE*>(utf8.data());
@@ -52,7 +82,7 @@ std::wstring ProtectSecret(const std::wstring& plain) {
  DATA_BLOB outBlob = {};
  if (!::CryptProtectData(&inBlob, L"SpeakCraft", nullptr, nullptr, nullptr,
   CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
-  return plain; // 极端环境加密失败时保持旧行为，至少不丢配置
+  return false; // 加密失败时绝不静默写明文
  }
  static const wchar_t kHex[] = L"0123456789abcdef";
  std::wstring out = L"dpapi:";
@@ -62,13 +92,15 @@ std::wstring ProtectSecret(const std::wstring& plain) {
   out += kHex[outBlob.pbData[i] & 0xF];
  }
  ::LocalFree(outBlob.pbData);
- return out;
+ protectedOut = std::move(out);
+ return true;
 }
 
-std::wstring UnprotectSecret(const std::wstring& stored) {
+std::wstring UnprotectSecret(const std::wstring& stored, bool& decryptFailed) {
+ decryptFailed = false;
  if (stored.rfind(L"dpapi:", 0) != 0) return stored; // 兼容旧明文
  const std::wstring hex = stored.substr(6);
- if (hex.empty() || (hex.size() % 2) != 0) return L"";
+ if (hex.empty() || (hex.size() % 2) != 0) { decryptFailed = true; return L""; }
  auto hexVal = [](wchar_t c) -> int {
   if (c >= L'0' && c <= L'9') return c - L'0';
   if (c >= L'a' && c <= L'f') return c - L'a' + 10;
@@ -80,15 +112,16 @@ std::wstring UnprotectSecret(const std::wstring& stored) {
  for (size_t i = 0; i < bytes.size(); ++i) {
   int hi = hexVal(hex[i * 2]);
   int lo = hexVal(hex[i * 2 + 1]);
-  if (hi < 0 || lo < 0) return L"";
+  if (hi < 0 || lo < 0) { decryptFailed = true; return L""; }
   bytes[i] = static_cast<char>((hi << 4) | lo);
  }
  DATA_BLOB inBlob = {};
  inBlob.pbData = reinterpret_cast<BYTE*>(bytes.data());
  inBlob.cbData = static_cast<DWORD>(bytes.size());
  DATA_BLOB outBlob = {};
- if (!::CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr, 0, &outBlob)) {
-  return L""; // 换了 Windows 用户/机器后无法解密，按未配置处理
+ if (!::CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+  decryptFailed = true;
+  return L""; // 换了 Windows 用户/机器后无法解密，按未配置处理，但由上层提示且不覆盖原密文
  }
  std::string utf8(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
  ::LocalFree(outBlob.pbData);
@@ -96,8 +129,8 @@ std::wstring UnprotectSecret(const std::wstring& stored) {
 }
 
 std::wstring GetIniString(const wchar_t* section, const wchar_t* key, const std::wstring& def) {
- wchar_t buf[4096] = {};
- DWORD n = ::GetPrivateProfileStringW(section, key, def.c_str(), buf, 4096, GetIniPath().c_str());
+ wchar_t buf[kConfigBufChars] = {};
+ DWORD n = ::GetPrivateProfileStringW(section, key, def.c_str(), buf, kConfigBufChars, GetIniPath().c_str());
  if (n == 0) return def;
  return Trim(std::wstring(buf, n));
 }
@@ -157,14 +190,18 @@ std::wstring GetIniPath() {
 
 void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
  eval.provider = GetIniString(L"eval", L"provider", L"tencent_soen");
- eval.secretId = UnprotectSecret(GetIniString(L"eval", L"secret_id", L""));
- eval.secretKey = UnprotectSecret(GetIniString(L"eval", L"secret_key", L""));
+ g_decryptFailedSecretId = false;
+ g_decryptFailedSecretKey = false;
+ g_decryptFailedLlmKey = false;
+ eval.secretId = UnprotectSecret(GetIniString(L"eval", L"secret_id", L""), g_decryptFailedSecretId);
+ eval.secretKey = UnprotectSecret(GetIniString(L"eval", L"secret_key", L""), g_decryptFailedSecretKey);
  eval.endpoint = GetIniString(L"eval", L"endpoint", L"soe.cloud.tencent.com");
  eval.appId = GetIniString(L"eval", L"app_id", L"");
  eval.version = GetIniString(L"eval", L"version", L"2018-07-24");
  eval.region = GetIniString(L"eval", L"region", L"ap-guangzhou");
- eval.timeoutMs = GetIniInt(L"eval", L"timeout_ms", 15000);
- if (eval.timeoutMs < 1000) eval.timeoutMs = 15000;
+ eval.timeoutMs = GetIniInt(L"eval", L"timeout_ms", 60000);
+ // 评测至少保留 30 秒接收窗口；旧版单字段默认 15 秒会迁移到 60 秒，避免 15 秒录音评测被过早中断。
+ if (eval.timeoutMs < 30000) eval.timeoutMs = 60000;
  if (eval.timeoutMs > 300000) eval.timeoutMs = 300000;
 
  // 历史版本曾写入 REST API 域名；新版智聆口语评测统一使用 WebSocket 域名。
@@ -175,15 +212,16 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
  if (eval.provider == L"tencent") eval.provider = L"tencent_soen";
  if (eval.region.empty()) eval.region = L"ap-guangzhou";
 
- llm.apiKey = UnprotectSecret(GetIniString(L"llm", L"api_key", L""));
+ llm.apiKey = UnprotectSecret(GetIniString(L"llm", L"api_key", L""), g_decryptFailedLlmKey);
  llm.endpoint = GetIniString(L"llm", L"endpoint",
  L"https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions");
  llm.model = GetIniString(L"llm", L"model", L"qwen-omni-flash");
  llm.modelType = GetIniString(L"llm", L"model_type", L"auto");
- llm.timeoutMs = GetIniInt(L"llm", L"timeout_ms", 30000);
- llm.feedbackEnabled = GetIniInt(L"llm", L"enable_feedback", 1) != 0;
- if (llm.timeoutMs < 1000) llm.timeoutMs = 30000;
+ llm.timeoutMs = GetIniInt(L"llm", L"timeout_ms", 120000);
+ // 多模态音频生成耗时较长，低于 60 秒容易在生成阶段误触发接收超时；旧配置里与评测共用的 15/30 秒会迁移到 60 秒。
+ if (llm.timeoutMs < 60000) llm.timeoutMs = 60000;
  if (llm.timeoutMs > 300000) llm.timeoutMs = 300000;
+ llm.feedbackEnabled = GetIniInt(L"llm", L"enable_feedback", 1) != 0;
 
  limits.dailyEvalLimit = GetIniInt(L"limits", L"daily_eval_limit", 200);
  limits.dailyLlmLimit = GetIniInt(L"limits", L"daily_llm_limit", 50);
@@ -196,15 +234,32 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
 bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limits) {
  bool ok = true;
  ok = SetIniString(L"eval", L"provider", eval.provider) && ok;
- ok = SetIniString(L"eval", L"secret_id", ProtectSecret(eval.secretId)) && ok;
- ok = SetIniString(L"eval", L"secret_key", ProtectSecret(eval.secretKey)) && ok;
+
+ // 密钥字段：若本次加载时解密失败且用户仍留空，跳过写入以保留原密文，避免空串覆盖导致原配置永久丢失。
+ auto saveSecret = [&ok](const wchar_t* section, const wchar_t* key, const std::wstring& plain,
+  bool& decryptFailedFlag) -> bool {
+  if (decryptFailedFlag && plain.empty()) return true; // 保留原密文，本次不算写失败
+  std::wstring stored;
+  if (!ProtectSecret(plain, stored)) {
+   ok = false; // 加密失败：不写明文，保留旧值并由上层提示保存失败
+   return false;
+  }
+  if (!SetIniString(section, key, stored)) {
+   ok = false;
+   return false;
+  }
+  decryptFailedFlag = false;
+  return true;
+ };
+ saveSecret(L"eval", L"secret_id", eval.secretId, g_decryptFailedSecretId);
+ saveSecret(L"eval", L"secret_key", eval.secretKey, g_decryptFailedSecretKey);
  ok = SetIniString(L"eval", L"endpoint", eval.endpoint) && ok;
  ok = SetIniString(L"eval", L"app_id", eval.appId) && ok;
  ok = SetIniString(L"eval", L"version", eval.version) && ok;
  ok = SetIniString(L"eval", L"region", eval.region) && ok;
  ok = SetIniInt(L"eval", L"timeout_ms", eval.timeoutMs) && ok;
 
- ok = SetIniString(L"llm", L"api_key", ProtectSecret(llm.apiKey)) && ok;
+ saveSecret(L"llm", L"api_key", llm.apiKey, g_decryptFailedLlmKey);
  ok = SetIniString(L"llm", L"endpoint", llm.endpoint) && ok;
  ok = SetIniString(L"llm", L"model", llm.model) && ok;
  ok = SetIniString(L"llm", L"model_type", llm.modelType) && ok;
@@ -217,43 +272,59 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
 }
 
 QuotaStatus TryConsumeEval(int dailyLimit) {
- if (!ResetUsageIfNeeded()) return QuotaStatus::WriteFailed;
+ ScopedQuotaLock lock;
+ if (!lock.Locked() || !ResetUsageIfNeeded()) return QuotaStatus::WriteFailed;
  int limit = SafeLimit(dailyLimit, 200);
  int used = GetIniInt(L"usage", L"eval_count", 0);
+ if (used < 0) used = 0;
  if (used >= limit) return QuotaStatus::LimitReached;
+ if (used >= 0x7FFFFFFF) return QuotaStatus::WriteFailed;
  if (!SetIniInt(L"usage", L"eval_count", used + 1)) return QuotaStatus::WriteFailed;
  return QuotaStatus::Ok;
 }
 
 QuotaStatus TryConsumeLlm(int dailyLimit) {
- if (!ResetUsageIfNeeded()) return QuotaStatus::WriteFailed;
+ ScopedQuotaLock lock;
+ if (!lock.Locked() || !ResetUsageIfNeeded()) return QuotaStatus::WriteFailed;
  int limit = SafeLimit(dailyLimit, 50);
  int used = GetIniInt(L"usage", L"llm_count", 0);
+ if (used < 0) used = 0;
  if (used >= limit) return QuotaStatus::LimitReached;
+ if (used >= 0x7FFFFFFF) return QuotaStatus::WriteFailed;
  if (!SetIniInt(L"usage", L"llm_count", used + 1)) return QuotaStatus::WriteFailed;
  return QuotaStatus::Ok;
 }
 
 void RefundEval() {
- if (!ResetUsageIfNeeded()) return;
+ ScopedQuotaLock lock;
+ if (!lock.Locked() || !ResetUsageIfNeeded()) return;
  int used = GetIniInt(L"usage", L"eval_count", 0);
  if (used > 0) SetIniInt(L"usage", L"eval_count", used - 1);
 }
 
 void RefundLlm() {
- if (!ResetUsageIfNeeded()) return;
+ ScopedQuotaLock lock;
+ if (!lock.Locked() || !ResetUsageIfNeeded()) return;
  int used = GetIniInt(L"usage", L"llm_count", 0);
  if (used > 0) SetIniInt(L"usage", L"llm_count", used - 1);
 }
 
 int GetEvalUsedToday() {
- ResetUsageIfNeeded();
- return GetIniInt(L"usage", L"eval_count", 0);
+ ScopedQuotaLock lock;
+ if (lock.Locked()) ResetUsageIfNeeded();
+ int used = GetIniInt(L"usage", L"eval_count", 0);
+ return used < 0 ? 0 : used;
 }
 
 int GetLlmUsedToday() {
- ResetUsageIfNeeded();
- return GetIniInt(L"usage", L"llm_count", 0);
+ ScopedQuotaLock lock;
+ if (lock.Locked()) ResetUsageIfNeeded();
+ int used = GetIniInt(L"usage", L"llm_count", 0);
+ return used < 0 ? 0 : used;
+}
+
+bool ConfigHasDecryptFailure() {
+ return g_decryptFailedSecretId || g_decryptFailedSecretKey || g_decryptFailedLlmKey;
 }
 
 std::wstring GetUsageText(const Limits& limits) {

@@ -9,6 +9,8 @@
 struct HttpResponse {
  bool ok = false; // 网络层是否成功
  DWORD status = 0; // HTTP 状态码
+ // 请求是否可能已经被服务端处理/计费：发出后超时、5xx、解析失败等为 true；连接失败或 4xx 拒绝为 false。
+ bool requestMayHaveBeenBilled = false;
  std::string body;
  std::wstring error;
  std::wstring url; // 实际请求地址（用于错误提示）

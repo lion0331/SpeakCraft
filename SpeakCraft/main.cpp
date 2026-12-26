@@ -46,6 +46,10 @@ namespace
 	constexpr UINT WM_APP_RECORD_PLAY_ERROR = WM_APP + 8;
 	constexpr UINT WM_APP_SPEECH_ERROR = WM_APP + 9;
 	constexpr UINT_PTR kRecordPollTimer = 1;
+	// 录音线程异常看门狗：超过 25 秒仍在录制，或手动停止后超过 10 秒仍未退出，就在状态栏提示。
+	ULONGLONG g_recordStartTick = 0;
+	ULONGLONG g_recordStopTick = 0;
+	bool g_recordHangWarned = false;
 
 	HINSTANCE g_hInst = nullptr;
 
@@ -72,19 +76,26 @@ namespace
 	// 朗读示范：SAPI 合成到内存 WAV 并做增益放大后，用 waveOut 播放。
 	HANDLE g_speechThread = nullptr;
 	HANDLE g_speechStopEvent = nullptr;
+	std::atomic<unsigned> g_speechGeneration{ 0 }; // 每次朗读递增，用于丢弃上一轮线程的陈旧消息
 
 	INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 	void EndProcessing(HWND hwnd);
 	bool StopRecordPlayback(HWND hwnd);
 	bool StopSpeaking(HWND hwnd, bool resetButton);
 	void ClearResultUi(HWND hwnd);
-	void StopAudioBeforeNavigate(HWND hwnd);
+	bool StopAudioBeforeNavigate(HWND hwnd);
 	bool WaitAndReleaseHandle(HANDLE& h, DWORD timeoutMs);
 	struct SpeechPlayParams
 	{
 		HWND hwnd = nullptr;
 		std::vector<uint8_t> wav;
 		HANDLE stopEvent = nullptr;
+		unsigned generation = 0;
+	};
+	struct SpeechErrorMsg
+	{
+		unsigned generation = 0;
+		std::wstring text;
 	};
 
 	struct WavInfo
@@ -161,6 +172,8 @@ namespace
 	std::vector<ControlLayout> g_mainLayout;
 	RECT g_mainClientInit{};
 	POINT g_minTrackSize{};
+	POINT g_baseMinTrackSize{};
+	UINT g_initialDpi = 96;
 	bool g_mainLayoutReady = false;
 	LOGFONTW g_baseLogFont{};
 	bool g_hasBaseLogFont = false;
@@ -225,11 +238,14 @@ namespace
 			g_scaledFontHeight = g_baseLogFont.lfHeight;
 		}
 
-		// 以初始窗口尺寸作为最小跟踪尺寸，避免被缩得太小。
+		// 以初始窗口尺寸作为最小跟踪尺寸，避免被缩得太小；初始 DPI 用于跨显示器时按比例换算最小尺寸。
 		RECT wr{};
 		::GetWindowRect(hwnd, &wr);
 		g_minTrackSize.x = wr.right - wr.left;
 		g_minTrackSize.y = wr.bottom - wr.top;
+		g_baseMinTrackSize = g_minTrackSize;
+		const UINT dpi = ::GetDpiForWindow(hwnd);
+		g_initialDpi = dpi != 0 ? dpi : 96;
 	}
 
 	void ApplyMainLayout(HWND hwnd, int clientW, int clientH)
@@ -288,6 +304,23 @@ namespace
 		LRESULT idx = SendDlgItemMessageW(hwnd, IDC_LESSON_COMBO, CB_GETCURSEL, 0, 0);
 		if (idx == CB_ERR) return 0;
 		return static_cast<int>(SendDlgItemMessageW(hwnd, IDC_LESSON_COMBO, CB_GETITEMDATA, idx, 0));
+	}
+
+	// 停止音频超时导致导航被取消时，把下拉框恢复为当前停留的册/课。
+	void SelectComboByData(HWND hwnd, int comboId, int value)
+	{
+		HWND cb = GetDlgItem(hwnd, comboId);
+		if (!cb) return;
+		const LRESULT count = SendMessageW(cb, CB_GETCOUNT, 0, 0);
+		for (LRESULT i = 0; i < count; ++i)
+		{
+			const LRESULT data = SendMessageW(cb, CB_GETITEMDATA, i, 0);
+			if (data != CB_ERR && static_cast<int>(data) == value)
+			{
+				SendMessageW(cb, CB_SETCURSEL, i, 0);
+				return;
+			}
+		}
 	}
 
 	void ShowCurrentSentence(HWND hwnd)
@@ -410,6 +443,7 @@ namespace
 		p->hwnd = hwnd;
 		p->wav = std::move(wav);
 		p->stopEvent = g_speechStopEvent;
+		p->generation = ++g_speechGeneration;
 		g_speechThread = ::CreateThread(nullptr, 0, SpeechPlayThread, p, 0, nullptr);
 		if (!g_speechThread)
 		{
@@ -751,11 +785,14 @@ namespace
 		HWND hwnd = p->hwnd;
 		std::vector<uint8_t> wav = std::move(p->wav);
 		HANDLE stopEvent = p->stopEvent;
+		const unsigned generation = p->generation;
 		delete p;
 
-		auto postError = [hwnd](const wchar_t* msg) {
-			PostMessageW(hwnd, WM_APP_SPEECH_ERROR, 0,
-				reinterpret_cast<LPARAM>(new std::wstring(msg)));
+		auto postError = [hwnd, generation](const wchar_t* msg) {
+			auto* m = new SpeechErrorMsg();
+			m->generation = generation;
+			m->text = msg;
+			PostMessageW(hwnd, WM_APP_SPEECH_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(m));
 			};
 
 		WavInfo wi;
@@ -825,7 +862,7 @@ namespace
 
 		if (!stopped)
 		{
-			PostMessageW(hwnd, WM_APP_SPEECH_DONE, 0, 0);
+			PostMessageW(hwnd, WM_APP_SPEECH_DONE, static_cast<WPARAM>(generation), 0);
 		}
 		return 0;
 	}
@@ -1010,24 +1047,40 @@ namespace
 	}
 
 	// 切课/切句/切模式前停止正在进行的朗读与录音播放，避免声音与屏幕内容不一致。
-	void StopAudioBeforeNavigate(HWND hwnd)
+	// 返回 false 表示音频线程超时未停，调用方应取消本次导航并恢复控件显示。
+	bool StopAudioBeforeNavigate(HWND hwnd)
 	{
 		bool stopped = false;
 		if (g_speaking || g_speechThread)
 		{
-			if (StopSpeaking(hwnd, true)) stopped = true;
+			if (!StopSpeaking(hwnd, true))
+			{
+				if (hwnd) SetStatus(hwnd, L"停止朗读超时，已取消切换，请稍后重试。");
+				return false;
+			}
+			stopped = true;
 		}
 		if (g_playingRecording || g_playThread)
 		{
-			if (StopRecordPlayback(hwnd)) stopped = true;
+			if (!StopRecordPlayback(hwnd))
+			{
+				if (hwnd) SetStatus(hwnd, L"停止录音播放超时，已取消切换，请稍后重试。");
+				return false;
+			}
+			stopped = true;
 		}
 		if (stopped && hwnd && !g_processing && !g_recorder.IsRecording())
 			SetStatus(hwnd, L"已停止播放。点击“朗读示范”可听标准发音。");
+		return true;
 	}
 
 	void OnBookChanged(HWND hwnd)
 	{
-		StopAudioBeforeNavigate(hwnd);
+		if (!StopAudioBeforeNavigate(hwnd))
+		{
+			SelectComboByData(hwnd, IDC_BOOK_COMBO, g_currentBook);
+			return;
+		}
 		g_currentBook = GetSelectedBook(hwnd);
 		PopulateLessons(hwnd);
 		g_currentLesson = GetSelectedLesson(hwnd);
@@ -1038,7 +1091,11 @@ namespace
 
 	void OnLessonChanged(HWND hwnd)
 	{
-		StopAudioBeforeNavigate(hwnd);
+		if (!StopAudioBeforeNavigate(hwnd))
+		{
+			SelectComboByData(hwnd, IDC_LESSON_COMBO, g_currentLesson);
+			return;
+		}
 		g_currentLesson = GetSelectedLesson(hwnd);
 		g_sentenceIndex = 0;
 		ClearResultUi(hwnd);
@@ -1049,7 +1106,7 @@ namespace
 	{
 		size_t count = g_books.SentenceCount(g_currentBook, g_currentLesson);
 		if (count == 0) return;
-		StopAudioBeforeNavigate(hwnd);
+		if (!StopAudioBeforeNavigate(hwnd)) return;
 		if (delta < 0)
 		{
 			g_sentenceIndex = (g_sentenceIndex == 0) ? (count - 1) : (g_sentenceIndex - 1);
@@ -1066,7 +1123,7 @@ namespace
 	{
 		size_t count = g_books.SentenceCount(g_currentBook, g_currentLesson);
 		if (count == 0) return;
-		StopAudioBeforeNavigate(hwnd);
+		if (!StopAudioBeforeNavigate(hwnd)) return;
 		size_t next = static_cast<size_t>(std::rand()) % count;
 		if (count > 1 && next == g_sentenceIndex)
 			next = (next + 1) % count;
@@ -1195,10 +1252,8 @@ namespace
 		PostMessageW(hwnd, WM_APP_STATUS, 0, (LPARAM) new std::wstring(text));
 	}
 
-	DWORD WINAPI ProcessThread(LPVOID lp)
+	void ProcessFlow(ProcessParams* p)
 	{
-		auto* p = static_cast<ProcessParams*>(lp);
-
 		if (p->freeMode)
 		{
 			// 副模式：自由口语对话（多模态音频，手动开启，默认关闭）
@@ -1207,16 +1262,14 @@ namespace
 			{
 				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
 					(LPARAM) new ChatFlowResult{ false, L"大模型 API Key 或模型名称未配置，请先到“设置”中填写。", L"" });
-				delete p;
-				return 0;
+				return;
 			}
 			if (DetectModelKind(p->llm) != LlmModelKind::Multimodal)
 			{
 				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
 					(LPARAM) new ChatFlowResult{ false,
 						L"当前配置的模型不是多模态模型，无法进行音频对话。请在设置中将模型类型改为“多模态”，或改用 qwen-omni 等音频模型。", L"" });
-				delete p;
-				return 0;
+				return;
 			}
 			const QuotaStatus qs = TryConsumeLlm(p->limits.dailyLlmLimit);
 			if (qs != QuotaStatus::Ok)
@@ -1226,8 +1279,7 @@ namespace
 					: L"无法更新每日调用次数统计（SpeakCraft.ini 可能没有写权限），本次对话未发送。";
 				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
 					(LPARAM) new ChatFlowResult{ false, msg, L"" });
-				delete p;
-				return 0;
+				return;
 			}
 			PostStatus(p->hwnd, L"正在调用多模态大模型进行口语对话…");
 			std::string b64 = base64::encode(std::string(
@@ -1243,13 +1295,12 @@ namespace
 			}
 			else
 			{
-				// 请求失败不占用当日额度，避免网络/密钥错误把次数白扣掉。
-				RefundLlm();
+				// 只有确定请求尚未被服务端处理/计费时才退还额度；发出后超时等不确定失败不退，避免突破每日上限。
+				if (!r.mayHaveBeenBilled) RefundLlm();
 				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
 					(LPARAM) new ChatFlowResult{ false, r.error, L"" });
 			}
-			delete p;
-			return 0;
+			return;
 		}
 
 		// 主模式：课文跟读（评测 API + 纯文本大模型点评，极低成本）
@@ -1257,8 +1308,7 @@ namespace
 		{
 			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
 				(LPARAM) new EvalFlowResult{ false, L"口语评测的 SecretId / SecretKey / AppId 未配置，请先到“设置”中填写。" });
-			delete p;
-			return 0;
+			return;
 		}
 		const bool appIdNumeric = !p->eval.appId.empty() && std::all_of(p->eval.appId.begin(), p->eval.appId.end(),
 			[](wchar_t c) { return c >= L'0' && c <= L'9'; });
@@ -1266,15 +1316,13 @@ namespace
 		{
 			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
 				(LPARAM) new EvalFlowResult{ false, L"AppId 格式不正确：应为纯数字的腾讯智聆应用 ID，请在“设置”中检查。" });
-			delete p;
-			return 0;
+			return;
 		}
 		if (p->refText.empty())
 		{
 			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
 				(LPARAM) new EvalFlowResult{ false, L"当前没有可评测的句子，请先选择教材和课程。" });
-			delete p;
-			return 0;
+			return;
 		}
 		const QuotaStatus qs = TryConsumeEval(p->limits.dailyEvalLimit);
 		if (qs != QuotaStatus::Ok)
@@ -1284,19 +1332,17 @@ namespace
 				: L"无法更新每日口语评测次数统计（SpeakCraft.ini 可能没有写权限），本次评测未发送。";
 			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
 				(LPARAM) new EvalFlowResult{ false, msg });
-			delete p;
-			return 0;
+			return;
 		}
 
 		PostStatus(p->hwnd, L"正在调用口语评测接口…");
 		EvalResult er = EvaluateSpeech(p->eval, p->eval.appId, p->refText, p->wav);
 		if (!er.success)
 		{
-			RefundEval();
+			if (!er.mayHaveBeenBilled) RefundEval();
 			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
 				(LPARAM) new EvalFlowResult{ false, er.error });
-			delete p;
-			return 0;
+			return;
 		}
 
 		// 评测完成，立即把评分推送到界面，不等待大模型点评。
@@ -1312,9 +1358,10 @@ namespace
 		}
 
 		std::wstring feedback;
+		bool feedbackGenerated = false; // 明确标记是否真正生成了 AI 点评，界面状态文案不再靠字符串前缀猜测
 		if (!p->llm.feedbackEnabled)
 		{
-			// 用户已在设置中关闭 AI 教学点评：不调用大模型，也不消耗额度。
+			// 用户已关闭 AI 教学点评：不调用大模型，也不消耗额度。
 			feedback = L"（已关闭 AI 教学点评，可在“设置”中重新开启。）";
 		}
 		else if (p->llm.apiKey.empty() || p->llm.model.empty())
@@ -1323,12 +1370,12 @@ namespace
 		}
 		else
 		{
-			const QuotaStatus qs = TryConsumeLlm(p->limits.dailyLlmLimit);
-			if (qs == QuotaStatus::LimitReached)
+			const QuotaStatus lqs = TryConsumeLlm(p->limits.dailyLlmLimit);
+			if (lqs == QuotaStatus::LimitReached)
 			{
 				feedback = L"（今日大模型调用次数已达上限，无法生成本次点评，请查看评分。）";
 			}
-			else if (qs == QuotaStatus::WriteFailed)
+			else if (lqs == QuotaStatus::WriteFailed)
 			{
 				feedback = L"（无法更新每日大模型调用次数统计，可能 SpeakCraft.ini 没有写权限，本次点评未生成。）";
 			}
@@ -1336,14 +1383,50 @@ namespace
 			{
 				PostStatus(p->hwnd, L"评测完成，正在生成 AI 教学点评…");
 				LlmResult lr = AskText(p->llm, BuildPrompt(p->refText, er.rawJson));
-				if (!lr.success) RefundLlm();
-				feedback = lr.success ? lr.content : (L"AI 点评失败：" + lr.error);
+				if (!lr.success)
+				{
+					if (!lr.mayHaveBeenBilled) RefundLlm();
+					feedback = L"AI 点评失败：" + lr.error;
+				}
+				else
+				{
+					feedback = lr.content;
+					feedbackGenerated = true;
+				}
 			}
 		}
 
-		// 点评生成完毕后单独推送，更新点评区并恢复界面。
-		PostMessageW(p->hwnd, WM_APP_EVAL_FEEDBACK, 0, (LPARAM) new std::wstring(std::move(feedback)));
+		// 点评生成完毕后单独推送，更新点评区并恢复界面；wParam 表示是否真正生成了点评。
+		PostMessageW(p->hwnd, WM_APP_EVAL_FEEDBACK, feedbackGenerated ? 1 : 0,
+			(LPARAM) new std::wstring(std::move(feedback)));
+	}
 
+	DWORD WINAPI ProcessThread(LPVOID lp)
+	{
+		auto* p = static_cast<ProcessParams*>(lp);
+		HWND hwnd = p->hwnd;
+		const bool freeMode = p->freeMode;
+		try
+		{
+			ProcessFlow(p);
+		}
+		catch (const std::exception& e)
+		{
+			// 后台线程未捕获异常会直接终止进程；这里兜底成一次普通失败消息，保证界面能恢复且内存释放。
+			const std::wstring err = L"处理过程发生异常：" + nlohmann::utf8_to_wide(e.what());
+			if (freeMode)
+				PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, (LPARAM) new ChatFlowResult{ false, err, L"" });
+			else
+				PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM) new EvalFlowResult{ false, err });
+		}
+		catch (...)
+		{
+			const std::wstring err = L"处理过程发生未知异常，请重试。";
+			if (freeMode)
+				PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, (LPARAM) new ChatFlowResult{ false, err, L"" });
+			else
+				PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM) new EvalFlowResult{ false, err });
+		}
 		delete p;
 		return 0;
 	}
@@ -1373,6 +1456,11 @@ namespace
 		SetAllMainControls(hwnd, true);
 		SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"开始录音 (最长15秒)");
 		EnableWindow(GetDlgItem(hwnd, IDC_PLAY_RECORD_BUTTON), HasPlayableRecording() ? TRUE : FALSE);
+		// 自由对话模式必须调用多模态大模型，不受“生成 AI 教学点评”开关控制，因此在该模式下禁用该复选框。
+		if (g_freeMode)
+		{
+			EnableWindow(GetDlgItem(hwnd, IDC_LLM_FEEDBACK_CHECK), FALSE);
+		}
 	}
 
 	// 处理中：除停止/退出外全部禁用，避免切换句子导致评分与句子错位、以及与后台线程竞争配置。
@@ -1439,6 +1527,9 @@ namespace
 			return;
 		}
 		KillTimer(hwnd, kRecordPollTimer);
+		g_recordStartTick = 0;
+		g_recordStopTick = 0;
+		g_recordHangWarned = false;
 		SetIdleUi(hwnd);
 
 		std::vector<uint8_t> wav = g_recorder.WavData();
@@ -1494,6 +1585,9 @@ namespace
 			}
 			SetRecordingUi(hwnd);
 			SetStatus(hwnd, L"录音中… 最长15秒，再次点击结束。");
+			g_recordStartTick = ::GetTickCount64();
+			g_recordStopTick = 0;
+			g_recordHangWarned = false;
 			// 启动轮询定时器：录音线程结束（手动停止或15秒自动停止）后自动收尾
 			SetTimer(hwnd, kRecordPollTimer, 100, nullptr);
 		}
@@ -1502,6 +1596,7 @@ namespace
 			// 停止录音：立即置停止信号，不阻塞 UI 线程。
 			// 轮询定时器会在录音线程真正退出后调用 FinalizeRecording。
 			g_recorder.Stop();
+			g_recordStopTick = ::GetTickCount64();
 			SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"正在停止…");
 			EnableWindow(GetDlgItem(hwnd, IDC_RECORD_BUTTON), FALSE);
 			SetStatus(hwnd, L"正在停止录音并生成音频…");
@@ -1542,6 +1637,10 @@ namespace
 		size_t loadedLessons = g_books.Lessons().size();
 		std::wstring ready = L"已加载 " + std::to_wstring(loadedLessons) +
 			L" 课。点击“开始录音”跟读，或勾选“自由对话”后自由口语练习。";
+		if (ConfigHasDecryptFailure())
+		{
+			ready += L"\n注意：部分密钥无法解密（配置可能来自其他 Windows 用户/电脑），请到“设置”重新填写；留空保存不会覆盖原密文。";
+		}
 		SetIdleUi(hwnd);
 		SetStatus(hwnd, ready.c_str());
 	}
@@ -1568,13 +1667,13 @@ namespace
 		SetStatus(hwnd, L"评测完成。");
 	}
 
-	void HandleEvalFeedback(HWND hwnd, const std::wstring& feedback)
+	void HandleEvalFeedback(HWND hwnd, const std::wstring& feedback, bool generated)
 	{
 		SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, BeautifyFeedback(feedback).c_str());
-		if (feedback.rfind(L"AI 点评失败", 0) == 0 || feedback.rfind(L"（", 0) == 0)
-			SetStatus(hwnd, L"评测完成（未生成 AI 教学点评）。点击“朗读示范”可听标准发音。");
-		else
+		if (generated)
 			SetStatus(hwnd, L"完成。点击“朗读示范”可听标准发音。");
+		else
+			SetStatus(hwnd, L"评测完成（未生成 AI 教学点评）。点击“朗读示范”可听标准发音。");
 		UpdateUsage(hwnd);
 	}
 
@@ -1614,6 +1713,13 @@ namespace
 			// Per-Monitor V2 下窗口跨显示器/系统缩放变化时，按系统建议矩形迁移；
 			// 随后的 WM_SIZE 会按新客户区与初始布局的比例重新缩放控件和字体。
 			auto* suggested = reinterpret_cast<const RECT*>(lp);
+			// 跨显示器 DPI 变化时同步换算最小窗口尺寸，避免高 DPI 屏上仍沿用低 DPI 的最小像素尺寸。
+			const UINT newDpi = HIWORD(wp);
+			if (newDpi != 0 && g_baseMinTrackSize.x > 0 && g_baseMinTrackSize.y > 0)
+			{
+				g_minTrackSize.x = ::MulDiv(g_baseMinTrackSize.x, static_cast<int>(newDpi), static_cast<int>(g_initialDpi));
+				g_minTrackSize.y = ::MulDiv(g_baseMinTrackSize.y, static_cast<int>(newDpi), static_cast<int>(g_initialDpi));
+			}
 			if (suggested)
 			{
 				SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
@@ -1635,10 +1741,21 @@ namespace
 		case WM_TIMER:
 			if (wp == kRecordPollTimer)
 			{
-				// 录音线程已退出（手动停止或15秒自动停止）则收尾
+				// 录音线程已退出（手动停止或15秒自动停止）则收尾；若长时间仍卡在录音状态，给出明确提示而不是无限等待。
 				if (!g_recorder.IsRecording())
 				{
 					FinalizeRecording(hwnd);
+				}
+				else if (!g_recordHangWarned)
+				{
+					const ULONGLONG now = ::GetTickCount64();
+					const bool stopTimeout = g_recordStopTick != 0 && now - g_recordStopTick > 10000;
+					const bool autoStopTimeout = g_recordStartTick != 0 && now - g_recordStartTick > 25000;
+					if (stopTimeout || autoStopTimeout)
+					{
+						g_recordHangWarned = true;
+						SetStatus(hwnd, L"录音线程长时间未响应（麦克风驱动可能卡住）。请再次停止或关闭程序；关闭时会询问是否强制退出。");
+					}
 				}
 			}
 			return TRUE;
@@ -1685,14 +1802,20 @@ namespace
 			}
 			else if (id == IDC_MODE_CHECK)
 			{
+				if (!StopAudioBeforeNavigate(hwnd))
+				{
+					// 停止超时：恢复模式复选框到切换前的状态，避免界面与 g_freeMode 不一致。
+					CheckDlgButton(hwnd, IDC_MODE_CHECK, g_freeMode ? BST_CHECKED : BST_UNCHECKED);
+					return TRUE;
+				}
 				g_freeMode = (IsDlgButtonChecked(hwnd, IDC_MODE_CHECK) == BST_CHECKED);
 				// 切换模式时开启一段新的对话，避免沿用旧模式的上下文。
-				StopAudioBeforeNavigate(hwnd);
 				ClearResultUi(hwnd);
 				g_chatHistory.clear();
+				EnableWindow(GetDlgItem(hwnd, IDC_LLM_FEEDBACK_CHECK), g_freeMode ? FALSE : TRUE);
 				if (g_freeMode)
 				{
-					SetStatus(hwnd, L"自由对话模式已开启：使用多模态音频，费用较高，请注意用量。");
+					SetStatus(hwnd, L"自由对话模式已开启：使用多模态音频，费用较高，请注意用量；“生成 AI 教学点评”开关仅用于跟读模式。");
 				}
 				else
 				{
@@ -1736,8 +1859,8 @@ namespace
 			return TRUE;
 		}
 		case WM_APP_SPEECH_DONE: {
-			// 手动停止后的延迟通知：若当前未在朗读则忽略。
-			if (!g_speaking) return TRUE;
+			// 手动停止后或上一轮线程的延迟通知：generation 不匹配或当前未在朗读则忽略。
+			if (!g_speaking || static_cast<unsigned>(wp) != g_speechGeneration.load()) return TRUE;
 			WaitAndReleaseHandle(g_speechThread, 2000);
 			g_speaking = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
@@ -1748,21 +1871,18 @@ namespace
 			return TRUE;
 		}
 		case WM_APP_SPEECH_ERROR: {
-			auto* s = reinterpret_cast<std::wstring*>(lp);
-			if (!g_speaking)
+			auto* m = reinterpret_cast<SpeechErrorMsg*>(lp);
+			if (!g_speaking || !m || m->generation != g_speechGeneration.load())
 			{
 				// 已经手动停止或已开始新一轮朗读：旧线程的错误消息不应覆盖当前状态。
-				delete s;
+				delete m;
 				return TRUE;
 			}
 			WaitAndReleaseHandle(g_speechThread, 2000);
 			g_speaking = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
-			if (s)
-			{
-				SetStatus(hwnd, *s);
-				delete s;
-			}
+			SetStatus(hwnd, m->text);
+			delete m;
 			return TRUE;
 		}
 		case WM_APP_RECORD_PLAY_DONE:
@@ -1817,7 +1937,7 @@ namespace
 			auto* s = reinterpret_cast<std::wstring*>(lp);
 			if (s)
 			{
-				HandleEvalFeedback(hwnd, *s);
+				HandleEvalFeedback(hwnd, *s, wp != 0);
 				delete s;
 			}
 			EndProcessing(hwnd);
@@ -1855,7 +1975,13 @@ namespace
 				g_recorder.Stop();
 				if (!g_recorder.WaitUntilFinished(5000))
 				{
-					MessageBoxW(hwnd, L"录音线程仍在收尾，请稍后重试关闭。", L"SpeakCraft", MB_ICONINFORMATION);
+					const int answer = MessageBoxW(hwnd,
+						L"录音线程仍未退出（麦克风驱动可能卡住）。\n是否强制退出 SpeakCraft？强制退出不会保存未完成的录音。",
+						L"SpeakCraft", MB_ICONWARNING | MB_YESNO);
+					if (answer == IDYES)
+					{
+						::ExitProcess(0); // 卡死时正常析构无法安全回收线程，只能结束整个进程
+					}
 					return TRUE;
 				}
 			}
@@ -1878,11 +2004,13 @@ namespace
 
 	void SaveSettings(HWND hwnd)
 	{
-		wchar_t buf[4096] = {};
+		// 与 config_ini.cpp 的 kConfigBufChars 保持一致，避免长 API Key/DPAPI 密文被截断。
+		constexpr DWORD kEditBufChars = 16384;
+		wchar_t buf[kEditBufChars] = {};
 
 		auto readTrim = [&](int id) -> std::wstring {
 			buf[0] = L'\0';
-			GetDlgItemTextW(hwnd, id, buf, 4096);
+			GetDlgItemTextW(hwnd, id, buf, kEditBufChars);
 			return TrimWide(buf);
 		};
 
@@ -1908,11 +2036,17 @@ namespace
 			if (data) g_llm.modelType = reinterpret_cast<const wchar_t*>(data);
 		}
 
-		int timeoutSec = GetDlgItemInt(hwnd, IDC_TIMEOUT_EDIT, nullptr, FALSE);
-		if (timeoutSec <= 0) timeoutSec = 30;
-		if (timeoutSec > 300) timeoutSec = 300;
-		g_eval.timeoutMs = timeoutSec * 1000;
-		g_llm.timeoutMs = timeoutSec * 1000;
+		// 评测与大模型超时分别配置，底层严格按此值执行（不再暗中强制 60/120 秒下限）。
+		int evalTimeoutSec = GetDlgItemInt(hwnd, IDC_EVAL_TIMEOUT_EDIT, nullptr, FALSE);
+		if (evalTimeoutSec <= 0) evalTimeoutSec = 60;
+		if (evalTimeoutSec < 30) evalTimeoutSec = 30;
+		if (evalTimeoutSec > 300) evalTimeoutSec = 300;
+		int llmTimeoutSec = GetDlgItemInt(hwnd, IDC_LLM_TIMEOUT_EDIT, nullptr, FALSE);
+		if (llmTimeoutSec <= 0) llmTimeoutSec = 120;
+		if (llmTimeoutSec < 60) llmTimeoutSec = 60;
+		if (llmTimeoutSec > 300) llmTimeoutSec = 300;
+		g_eval.timeoutMs = evalTimeoutSec * 1000;
+		g_llm.timeoutMs = llmTimeoutSec * 1000;
 
 		int evalLimit = GetDlgItemInt(hwnd, IDC_EVAL_LIMIT_EDIT, nullptr, FALSE);
 		int llmLimit = GetDlgItemInt(hwnd, IDC_LLM_LIMIT_EDIT, nullptr, FALSE);
@@ -1926,11 +2060,18 @@ namespace
 		bool saved = SaveConfig(g_eval, g_llm, g_limits);
 		if (saved)
 		{
-			MessageBoxW(hwnd, L"设置已保存到 exe 同级目录 SpeakCraft.ini", L"提示", MB_OK);
+			if (ConfigHasDecryptFailure())
+			{
+				MessageBoxW(hwnd, L"其余设置已保存；无法解密的旧密钥仍保留原密文，请重新填写对应密钥。", L"提示", MB_ICONINFORMATION);
+			}
+			else
+			{
+				MessageBoxW(hwnd, L"设置已保存到 exe 同级目录 SpeakCraft.ini", L"提示", MB_OK);
+			}
 		}
 		else
 		{
-			MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限。\n本次设置仅在当前进程内生效。",
+			MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限，或密钥加密失败（加密失败时不会降级为明文写入）。\n本次设置仅在当前进程内生效。",
 				L"提示", MB_ICONWARNING);
 		}
 		EndDialog(hwnd, 0);
@@ -1964,8 +2105,14 @@ namespace
 
 			SetDlgItemInt(hwnd, IDC_EVAL_LIMIT_EDIT, g_limits.dailyEvalLimit, FALSE);
 			SetDlgItemInt(hwnd, IDC_LLM_LIMIT_EDIT, g_limits.dailyLlmLimit, FALSE);
-			SetDlgItemInt(hwnd, IDC_TIMEOUT_EDIT, g_eval.timeoutMs / 1000, FALSE);
-			SetDlgItemTextW(hwnd, IDC_USAGE_SETTINGS_STATIC, GetUsageText(g_limits).c_str());
+			SetDlgItemInt(hwnd, IDC_EVAL_TIMEOUT_EDIT, g_eval.timeoutMs / 1000, FALSE);
+			SetDlgItemInt(hwnd, IDC_LLM_TIMEOUT_EDIT, g_llm.timeoutMs / 1000, FALSE);
+			std::wstring usage = GetUsageText(g_limits);
+			if (ConfigHasDecryptFailure())
+			{
+				usage = L"部分密钥无法解密，请重新填写；留空保存不会覆盖原密文。\r\n" + usage;
+			}
+			SetDlgItemTextW(hwnd, IDC_USAGE_SETTINGS_STATIC, usage.c_str());
 			return TRUE;
 		}
 

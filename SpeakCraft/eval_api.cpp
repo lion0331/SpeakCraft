@@ -6,8 +6,10 @@
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -286,14 +288,23 @@ namespace
  {
   if (!obj.is_object() || !obj.contains(key)) return def;
   const auto& v = obj[key];
-  if (v.is_number()) return static_cast<int>(v.get<double>());
+  if (v.is_number())
+  {
+   const double d = v.get<double>();
+   if (!std::isfinite(d) || d < static_cast<double>(INT_MIN) || d > static_cast<double>(INT_MAX))
+    return def;
+   return static_cast<int>(d);
+  }
   if (v.is_boolean()) return v.get<bool>() ? 1 : 0;
   if (v.is_string())
   {
-   std::string s = v.get<std::string>();
+   const std::string s = v.get<std::string>();
    char* end = nullptr;
-   long n = std::strtol(s.c_str(), &end, 10);
-   if (end && end != s.c_str() && *end == '\0') return static_cast<int>(n);
+   errno = 0;
+   const long n = std::strtol(s.c_str(), &end, 10);
+   if (errno != ERANGE && end && end != s.c_str() && *end == '\0' &&
+       n >= INT_MIN && n <= INT_MAX)
+    return static_cast<int>(n);
   }
   return def;
  }
@@ -533,6 +544,11 @@ namespace
      {
       nextIsKey = true;
      }
+     else if (s_[p] == '{' || s_[p] == '[')
+     {
+      // 冒号后带空白的嵌套对象/数组是值，不是下一个 key（如 `Tone: {Valid:false}`）。
+      nextIsKey = false;
+     }
      else if (s_[p] == '"')
      {
       size_t q = p + 1;
@@ -547,14 +563,18 @@ namespace
       while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
       nextIsKey = q < s_.size() && s_[q] == ':';
      }
-     else
+     else if (std::isalpha(static_cast<unsigned char>(s_[p])) || s_[p] == '_')
      {
       size_t q = p;
-      while (q < s_.size() && s_[q] != ':' && s_[q] != ' ' && s_[q] != '\t' &&
-             s_[q] != '\r' && s_[q] != '\n' && s_[q] != ',' && s_[q] != '}' && s_[q] != ']')
+      while (q < s_.size() && (std::isalnum(static_cast<unsigned char>(s_[q])) || s_[q] == '_' || s_[q] == '-'))
        ++q;
       while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
       nextIsKey = q < s_.size() && s_[q] == ':';
+     }
+     else
+     {
+      // 数字、负号等开头的 token 是值，不可能是下一条裸 key。
+      nextIsKey = false;
      }
      if (nextIsKey)
      {
@@ -694,14 +714,19 @@ namespace
 
  std::string ReadResponseBody(HINTERNET hRequest)
  {
+  constexpr size_t kMaxErrorBodyBytes = 1024u * 1024u; // 错误响应体上限 1MB
   std::string body;
   DWORD available = 0;
   while (::WinHttpQueryDataAvailable(hRequest, &available) && available > 0)
   {
-   std::vector<char> chunk(available);
+   const size_t remaining = body.size() < kMaxErrorBodyBytes ? kMaxErrorBodyBytes - body.size() : 0;
+   if (remaining == 0) break;
+   const DWORD toRead = available < remaining ? available : static_cast<DWORD>(remaining);
+   std::vector<char> chunk(toRead);
    DWORD read = 0;
-   if (!::WinHttpReadData(hRequest, chunk.data(), available, &read) || read == 0) break;
+   if (!::WinHttpReadData(hRequest, chunk.data(), toRead, &read) || read == 0) break;
    body.append(chunk.data(), read);
+   if (read < toRead) break;
   }
   return body;
  }
@@ -739,6 +764,7 @@ namespace
   HINTERNET hConnect = nullptr;
   HINTERNET hRequest = nullptr;
   HINTERNET hWebSocket = nullptr;
+  SoeReceiveState rx; // 提前声明，避免 goto cleanup 跳过带非平凡构造的局部对象
 
   hSession = ::WinHttpOpen(L"SpeakCraft/1.0",
                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -871,6 +897,18 @@ namespace
     res.error = L"WebSocket 握手未收到服务端确认（连接被关闭）";
     goto cleanup;
    }
+   // 若服务端把握手 JSON 和后续帧合并在同一条消息里，把剩余完整 JSON 转入结果状态，避免丢弃。
+   std::string extra;
+   while (ExtractJsonObject(handshakeText, extra))
+   {
+    ProcessSoeMessage(extra, rx);
+    if (rx.failed || rx.finalSeen) break;
+   }
+   if (rx.failed)
+   {
+    res.error = rx.error;
+    goto cleanup;
+   }
   }
 
   {
@@ -890,6 +928,8 @@ namespace
     res.error = L"发送音频数据失败，错误码 " + std::to_wstring(err);
     goto cleanup;
    }
+   // 音频已成功发出：此后无论超时、断开还是结果异常，服务端都可能已处理并计费，不能退还本地额度。
+   res.mayHaveBeenBilled = true;
 
    static const char kEndMessage[] = "{\"type\": \"end\"}";
    err = ::WinHttpWebSocketSend(hWebSocket,
@@ -904,12 +944,12 @@ namespace
   }
 
   {
-   SoeReceiveState rx;
    std::string textBuf;
    bool connectionClosed = false;
 
    for (;;)
    {
+    if (rx.finalSeen) break;
     BYTE buf[65536] = {};
     DWORD bytesRead = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
@@ -1109,8 +1149,9 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
 
  std::string pathAndQuery = path + "/" + std::to_string(appId) + "?" + qs.str();
 
- // 录音模式一次发送最长 60 秒音频，评估耗时通常接近音频时长，至少保留 60 秒接收超时。
- DWORD timeout = static_cast<DWORD>((std::max)(cfg.timeoutMs, 60000));
+ // 界面可分别配置评测超时；这里只做基本下限保护（10 秒），真实等待时间与设置一致。
+ DWORD timeout = cfg.timeoutMs > 0 ? static_cast<DWORD>(cfg.timeoutMs) : 60000;
+ if (timeout < 10000) timeout = 10000;
 
  res = SoeWebSocketEvaluate(hostW, Utf8ToWide(pathAndQuery), wavData, timeout);
  if (!res.success) return res;
