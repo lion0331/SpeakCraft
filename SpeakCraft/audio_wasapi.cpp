@@ -50,7 +50,7 @@ struct CoUninitGuard {
 struct WasapiRecorder::SharedState {
     HANDLE stopEvent = nullptr; // 手动重置事件：停止信号一旦置位保持有效
     LONG recording = 0;
-    int maxSeconds = 15;
+    int maxSeconds = 45;
     mutable std::mutex mutex;   // 保护 wav / error
     std::vector<uint8_t> wav;
     std::wstring error;
@@ -98,8 +98,8 @@ bool WasapiRecorder::Start(int maxSeconds) {
         // 否则该线程成功结束时又不会清空 error，会把有效 WAV 误判为失败。
         return failStart(L"正在录音中，不能重复开始录音。");
     }
-    if (maxSeconds <= 0) maxSeconds = 15;
-    if (maxSeconds > 15) maxSeconds = 15; // 单句录音时长限制：最大 15 秒
+    if (maxSeconds <= 0) maxSeconds = 45;
+    if (maxSeconds > 45) maxSeconds = 45; // 单句录音时长限制：最大 45 秒
 
     // 上一次录音线程可能刚写完数据但还没完全退出；最多等 1 秒回收，绝不关闭仍在运行的线程句柄。
     if (m_thread) {
@@ -379,7 +379,7 @@ void WasapiRecorder::Run(const std::shared_ptr<SharedState>& state) {
                 UINT32 packetFrames = 0;
                 HRESULT hrNext = pCapture->GetNextPacketSize(&packetFrames);
                 if (FAILED(hrNext)) {
-                    // 设备被拔出或被系统收回时，及时退出而不是空转到 15 秒。
+                    // 设备被拔出或被系统收回时，及时退出而不是空转到 45 秒。
                     captureOk = false;
                     break;
                 }

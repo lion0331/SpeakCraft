@@ -2043,11 +2043,11 @@ namespace
 		}
 	}
 
-	// 空闲状态：全部可操作；无句子/无有效录音时禁用对应按钮，避免录完 15 秒才发现没有评测目标。
+	// 空闲状态：全部可操作；无句子/无有效录音时禁用对应按钮，避免录完 45 秒才发现没有评测目标。
 	void SetIdleUi(HWND hwnd)
 	{
 		SetAllMainControls(hwnd, true);
-		SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"开始录音 (最长15秒)");
+		SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"开始录音 (最长45秒)");
 		RefreshIdleActionButtons(hwnd);
 		// 自由对话模式必须调用多模态大模型，不受“生成 AI 教学点评”开关控制，因此在该模式下禁用该复选框。
 		if (g_freeMode)
@@ -2187,7 +2187,7 @@ namespace
 
 		if (!g_recorder.IsRecording())
 		{
-			// 15 秒自动停止后，录音线程可能已经把 m_recording 置 0，但 100ms 定时器还没来得及收尾。
+			// 45 秒自动停止后，录音线程可能已经把 m_recording 置 0，但 100ms 定时器还没来得及收尾。
 			// 此时点击按钮必须执行 FinalizeRecording，不能直接开始新录音把刚录好的 WAV 覆盖掉。
 			if (g_recordStartTick != 0)
 			{
@@ -2226,14 +2226,14 @@ namespace
 				MessageBoxW(hwnd, L"无法启动录音轮询定时器，本次录音未开始。", L"录音失败", MB_ICONERROR);
 				return;
 			}
-			if (!g_recorder.Start(15))
+			if (!g_recorder.Start(45))
 			{
 				::KillTimer(hwnd, kRecordPollTimer);
 				MessageBoxW(hwnd, g_recorder.LastError().c_str(), L"录音失败", MB_ICONERROR);
 				return;
 			}
 			SetRecordingUi(hwnd);
-			SetStatus(hwnd, L"录音中… 最长15秒，再次点击结束。");
+			SetStatus(hwnd, L"录音中… 最长45秒，再次点击结束。");
 			g_recordStartTick = ::GetTickCount64();
 			g_recordStopTick = 0;
 			g_recordHangWarned = false;
@@ -2457,7 +2457,7 @@ namespace
 		case WM_TIMER:
 			if (wp == kRecordPollTimer)
 			{
-				// 录音线程已退出（手动停止或15秒自动停止）则收尾；若长时间仍卡在录音状态，给出明确提示而不是无限等待。
+				// 录音线程已退出（手动停止或45秒自动停止）则收尾；若长时间仍卡在录音状态，给出明确提示而不是无限等待。
 				if (!g_recorder.IsRecording())
 				{
 					FinalizeRecording(hwnd);
@@ -2466,7 +2466,7 @@ namespace
 				{
 					const ULONGLONG now = ::GetTickCount64();
 					const bool stopTimeout = g_recordStopTick != 0 && now - g_recordStopTick > 10000;
-					const bool autoStopTimeout = g_recordStartTick != 0 && now - g_recordStartTick > 25000;
+					const bool autoStopTimeout = g_recordStartTick != 0 && now - g_recordStartTick > 55000;
 					if (stopTimeout || autoStopTimeout)
 					{
 						g_recordHangWarned = true;
