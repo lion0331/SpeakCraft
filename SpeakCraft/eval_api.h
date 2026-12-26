@@ -32,4 +32,6 @@ struct EvalResult
 EvalResult EvaluateSpeech(const EvalConfig& cfg,
     const std::wstring& appIdStr,
     const std::wstring& refText,
-    const std::vector<uint8_t>& wavData);
+    const std::vector<uint8_t>& wavData,
+    // 是否已经尝试向服务端发送音频；仅在异常逃出函数时用于调用方准确判断额度是否应退还。
+    bool* requestAttempted = nullptr);

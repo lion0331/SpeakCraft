@@ -42,7 +42,12 @@ bool g_usageResetFailed = false;
 class ScopedQuotaLock {
 public:
  ScopedQuotaLock() {
-  m_mutex = ::CreateMutexW(nullptr, FALSE, L"Local\\SpeakCraftQuotaMutex");
+  // 优先使用全局命名空间，让不同登录会话（如多用户 RDP 会话）共享同一份 INI 时也能互斥；
+  // 无权限创建全局对象时回退到当前会话的 Local 锁，至少保证同会话多实例安全。
+  m_mutex = ::CreateMutexW(nullptr, FALSE, L"Global\\SpeakCraftQuotaMutex");
+  if (!m_mutex) {
+   m_mutex = ::CreateMutexW(nullptr, FALSE, L"Local\\SpeakCraftQuotaMutex");
+  }
   if (m_mutex) {
    const DWORD wait = ::WaitForSingleObject(m_mutex, 5000);
    m_locked = (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED);

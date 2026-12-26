@@ -22,10 +22,14 @@ struct LlmResult {
 LlmModelKind DetectModelKind(const LlmConfig& cfg);
 
 // 纯文本调用（课文跟读模式，极致省钱：只传评测 JSON + 标准句）
-LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt);
+// requestAttempted：可选输出参数，若函数异常逃出，用于判断是否已经进入网络发送阶段。
+LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt,
+                  bool* requestAttempted = nullptr);
 
 // 多模态音频调用（仅自由对话模式启用；非多模态模型会被拒绝）。
 // history：此前各轮助手的回复文本（时间顺序，旧→新），用于维持多轮对话上下文。
+// requestAttempted：可选输出参数，若函数异常逃出，用于判断是否已经进入网络发送阶段。
 LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
                    const std::string& audioBase64,
-                   const std::vector<std::wstring>& history = {});
+                   const std::vector<std::wstring>& history = {},
+                   bool* requestAttempted = nullptr);

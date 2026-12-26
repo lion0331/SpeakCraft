@@ -1014,24 +1014,38 @@ namespace
 				::PostMessageW(hwnd, WM_APP_SPEECH_STOPPED, static_cast<WPARAM>(generation), 0);
 			};
 
-		auto postError = [hwnd, generation](const std::wstring& msg) {
+		auto postError = [hwnd, generation](const wchar_t* msg) {
 			if (!hwnd) return;
 			SpeechErrorMsg* m = nullptr;
 			try
 			{
 				m = new SpeechErrorMsg();
 				m->generation = generation;
-				m->text = msg;
-				if (!::PostMessageW(hwnd, WM_APP_SPEECH_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(m)))
-				{
-					delete m;
-					m = nullptr;
-				}
+				m->text = msg ? msg : L"";
 			}
 			catch (...)
 			{
 				delete m;
-				// 后台线程内存不足时不再抛异常终止进程；界面可由用户再次点击朗读/停止恢复。
+				m = nullptr;
+			}
+			if (m && ::PostMessageW(hwnd, WM_APP_SPEECH_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(m)))
+				return;
+			delete m;
+			// 错误文本分配失败或详细消息投递失败时，也投递一条空错误消息让界面复位；
+			// 若队列仍无法接收，再退回到停止通知，避免 g_speaking/按钮永久卡住。
+			if (!::PostMessageW(hwnd, WM_APP_SPEECH_ERROR, static_cast<WPARAM>(generation), 0))
+				::PostMessageW(hwnd, WM_APP_SPEECH_STOPPED, static_cast<WPARAM>(generation), 0);
+			};
+		auto postErrorWithDetail = [&](const wchar_t* prefix, const std::wstring& detail) {
+			try
+			{
+				std::wstring msg = (prefix ? prefix : L"") + detail;
+				postError(msg.c_str());
+			}
+			catch (...)
+			{
+				// 异常处理路径不能因为错误文本再次分配失败而逃出或漏发复位通知。
+				postError(L"朗读失败：发生内部异常（内存不足或语音组件异常）。");
 			}
 			};
 
@@ -1055,7 +1069,7 @@ namespace
 			std::wstring synthErr;
 			if (!SynthesizeSpeechToWav(text, wav, synthErr))
 			{
-				if (!stopRequested()) postError(L"朗读失败：" + synthErr);
+				if (!stopRequested()) postErrorWithDetail(L"朗读失败：", synthErr);
 				else postStopped();
 				return 0;
 			}
@@ -1152,12 +1166,21 @@ namespace
 		catch (const std::exception& e)
 		{
 			releaseWaveBufSafely();
-			try
+			if (stopRequested())
 			{
-				if (stopRequested()) postStopped();
-				else postError(L"朗读失败：" + nlohmann::utf8_to_wide(e.what()));
+				postStopped();
 			}
-			catch (...) {}
+			else
+			{
+				try
+				{
+					postErrorWithDetail(L"朗读失败：", nlohmann::utf8_to_wide(e.what()));
+				}
+				catch (...)
+				{
+					postError(L"朗读失败：发生内部异常（内存不足或语音组件异常）。");
+				}
+			}
 		}
 		catch (...)
 		{
@@ -1761,13 +1784,11 @@ namespace
 				return;
 			}
 			quota.llmHeld = true;
-			bool llmMayHaveBeenBilled = false;
+			bool llmRequestAttempted = false;
 			try
 			{
 				PostStatus(p->hwnd, L"正在调用多模态大模型进行口语对话…");
-				// 与主模式一致：进入 AskAudio 后请求可能已经发出，若后续抛异常，额度按可能已计费保守保留。
-				llmMayHaveBeenBilled = true;
-				LlmResult r = AskAudio(p->llm, prompt, b64, p->chatHistory);
+				LlmResult r = AskAudio(p->llm, prompt, b64, p->chatHistory, &llmRequestAttempted);
 				if (r.success)
 				{
 					quota.llmHeld = false; // 本次调用成功，保留已扣额度
@@ -1783,9 +1804,9 @@ namespace
 			}
 			catch (...)
 			{
-				// 请求可能已经发出，异常路径不退还额度，并通过空 lparam 通知界面解除 busy 状态。
+				// 只有已进入网络发送阶段才按可能已计费保守保留额度；本地准备阶段异常应退还额度。
 				quota.llmHeld = false;
-				if (!llmMayHaveBeenBilled) RefundLlm();
+				if (!llmRequestAttempted) RefundLlm();
 				PostChatResult(p->hwnd, false, L"对话请求处理时发生内部异常，请稍后重试。", L"");
 			}
 			return;
@@ -1824,22 +1845,32 @@ namespace
 		quota.evalHeld = true;
 		PostStatus(p->hwnd, L"正在调用口语评测接口…");
 		EvalResult er;
+		bool evalRequestAttempted = false;
 		try
 		{
-			// EvaluateSpeech 一旦进入就可能已发送音频并产生计费；若异常逃出，不能当作未计费而退额度。
-			er = EvaluateSpeech(p->eval, p->eval.appId, p->refText, p->wav);
+			// EvaluateSpeech 只有在真正进入网络发送阶段时才会把 requestAttempted 置为 true；
+			// 若异常发生在本地准备阶段，可以安全退还额度。
+			er = EvaluateSpeech(p->eval, p->eval.appId, p->refText, p->wav, &evalRequestAttempted);
 		}
 		catch (...)
 		{
-			quota.evalHeld = false; // 保守保留额度，避免可能已计费的请求突破每日上限
-			PostEvalFailure(p->hwnd, L"评测请求处理时发生内部异常，本次额度按可能已计费保留，请稍后重试。");
+			quota.evalHeld = false;
+			if (!evalRequestAttempted)
+			{
+				RefundEval();
+				PostEvalFailure(p->hwnd, L"评测请求处理时发生内部异常，本次额度未扣除，请稍后重试。");
+			}
+			else
+			{
+				PostEvalFailure(p->hwnd, L"评测请求处理时发生内部异常，本次额度按可能已计费保留，请稍后重试。");
+			}
 			return;
 		}
 		if (!er.success)
 		{
 			quota.evalHeld = false;
 			if (!er.mayHaveBeenBilled) RefundEval();
-			PostEvalFailure(p->hwnd, er.error);
+			PostEvalFailure(p->hwnd, er.error.empty() ? L"评测失败，请稍后重试。" : er.error);
 			return;
 		}
 		quota.evalHeld = false; // 评测成功，保留已扣额度
@@ -1848,15 +1879,15 @@ namespace
 		// 评分推送失败（内存不足等）不能把已成功的评测升级成“评测失败”，只跳过评分显示继续点评。
 		try
 		{
-			auto* score = new EvalScoreResult();
+			auto score = std::make_unique<EvalScoreResult>();
 			score->ok = true;
 			score->total = er.totalScore;
 			score->acc = er.accuracy;
 			score->flu = er.fluency;
 			score->comp = er.completeness;
 			score->wordsText = BuildWordsText(er);
-			if (!::PostMessageW(p->hwnd, WM_APP_EVAL_SCORE, 0, reinterpret_cast<LPARAM>(score)))
-				delete score;
+			if (::PostMessageW(p->hwnd, WM_APP_EVAL_SCORE, 0, reinterpret_cast<LPARAM>(score.get())))
+				score.release();
 		}
 		catch (...)
 		{
@@ -1865,7 +1896,7 @@ namespace
 
 		std::wstring feedback;
 		bool feedbackGenerated = false; // 明确标记是否真正生成了 AI 点评，界面状态文案不再靠字符串前缀猜测
-		bool llmMayHaveBeenBilled = false;
+		bool llmRequestAttempted = false;
 		try
 		{
 			if (!p->llm.feedbackEnabled)
@@ -1893,9 +1924,7 @@ namespace
 					quota.llmHeld = true;
 					PostStatus(p->hwnd, L"正在生成 AI 教学点评…");
 					const std::wstring prompt = BuildPrompt(p->refText, er.rawJson);
-					// 进入 AskText 后请求可能已经发出；若后续出现未捕获异常，额度按可能已计费保守保留。
-					llmMayHaveBeenBilled = true;
-					LlmResult lr = AskText(p->llm, prompt);
+					LlmResult lr = AskText(p->llm, prompt, &llmRequestAttempted);
 					if (!lr.success)
 					{
 						quota.llmHeld = false;
@@ -1918,7 +1947,7 @@ namespace
 			if (quota.llmHeld)
 			{
 				quota.llmHeld = false;
-				if (!llmMayHaveBeenBilled) RefundLlm();
+				if (!llmRequestAttempted) RefundLlm();
 			}
 			feedbackGenerated = false;
 			try
@@ -2626,7 +2655,7 @@ namespace
 		}
 		case WM_APP_SPEECH_ERROR: {
 			auto* m = reinterpret_cast<SpeechErrorMsg*>(lp);
-			if (!g_speaking || !m || m->generation != g_speechGeneration.load())
+			if (!g_speaking || static_cast<unsigned>(wp) != g_speechGeneration.load())
 			{
 				// 已经手动停止或已开始新一轮朗读：旧线程的错误消息不应覆盖当前状态。
 				delete m;
@@ -2635,7 +2664,7 @@ namespace
 			WaitAndReleaseHandle(g_speechThread, 2000);
 			g_speaking = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
-			SetStatus(hwnd, m->text);
+			SetStatus(hwnd, m ? m->text : L"朗读失败：无法显示详细错误。");
 			delete m;
 			return TRUE;
 		}

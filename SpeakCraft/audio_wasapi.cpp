@@ -245,12 +245,14 @@ void WasapiRecorder::Run(const std::shared_ptr<SharedState>& state) {
     bool captureStarted = false;
     bool captureOk = true;
     struct CaptureStopGuard {
-        IAudioClient* client = nullptr;
+        // 保存指针变量的地址而不是当前指针值：事件模式回退时会 Release 并重新 Activate，
+        // 必须在析构时读取最新的 pAudioClient，才能在异常路径停止正在运行的采集流。
+        IAudioClient** clientPtr = nullptr;
         bool armed = false;
         ~CaptureStopGuard() {
-            if (armed && client) client->Stop();
+            if (armed && clientPtr && *clientPtr) (*clientPtr)->Stop();
         }
-    } captureStopGuard{pAudioClient};
+    } captureStopGuard{&pAudioClient};
 
     do {
         if (FAILED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,

@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -13,6 +14,53 @@
 #include "json.hpp"
 
 namespace {
+
+// 将带 UTF-16 BOM 的字节解码为 UTF-8；校验奇数字节、孤立代理项和转换失败。
+// error 非空表示解码失败；只有纯 BOM（内容为空）时返回空串且 error 为空。
+bool DecodeUtf16Bom(const std::string& bytes, bool bigEndian, std::string& outUtf8, std::wstring& error) {
+    outUtf8.clear();
+    error.clear();
+    const wchar_t* label = bigEndian ? L"UTF-16BE" : L"UTF-16LE";
+    if (bytes.size() < 2) { error = std::wstring(label) + L" 文件损坏"; return false; }
+    if (((bytes.size() - 2) % 2) != 0) {
+        error = std::wstring(label) + L" 文件损坏（BOM 后存在奇数孤立字节）";
+        return false;
+    }
+    const size_t n = (bytes.size() - 2) / 2;
+    std::wstring wide(n, L'\0');
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char b0 = static_cast<unsigned char>(bytes[2 + i * 2]);
+        const unsigned char b1 = static_cast<unsigned char>(bytes[2 + i * 2 + 1]);
+        const uint16_t unit = bigEndian
+            ? static_cast<uint16_t>((b0 << 8) | b1)
+            : static_cast<uint16_t>((b1 << 8) | b0);
+        wide[i] = static_cast<wchar_t>(unit);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t unit = static_cast<uint16_t>(wide[i]);
+        if (unit >= 0xD800 && unit <= 0xDBFF) {
+            if (i + 1 >= n) {
+                error = std::wstring(label) + L" 文件损坏（存在孤立的高位代理项）";
+                return false;
+            }
+            const uint16_t low = static_cast<uint16_t>(wide[i + 1]);
+            if (low < 0xDC00 || low > 0xDFFF) {
+                error = std::wstring(label) + L" 文件损坏（存在孤立的高位代理项）";
+                return false;
+            }
+            ++i;
+        } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+            error = std::wstring(label) + L" 文件损坏（存在孤立的低位代理项）";
+            return false;
+        }
+    }
+    outUtf8 = nlohmann::wide_to_utf8(wide);
+    if (!wide.empty() && outUtf8.empty()) {
+        error = std::wstring(label) + L" 转换为 UTF-8 失败";
+        return false;
+    }
+    return true;
+}
 
 // 读取文本文件并自动去除 UTF-8 BOM；若为 UTF-16(LE/BE) 自动转换为 UTF-8。
 // error 非空表示读取/解码失败；空文件返回空串且 error 为空，由调用方按“文件为空”提示。
@@ -43,26 +91,16 @@ std::string ReadAllText(const std::wstring& path, std::wstring& error) {
 
     // UTF-16 LE BOM: FF FE
     if (static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
-        if (((bytes.size() - 2) % 2) != 0) { error = L"UTF-16LE 文件损坏（BOM 后存在奇数孤立字节）"; return ""; }
-        std::wstring wide;
-        size_t n = (bytes.size() - 2) / 2;
-        wide.resize(n);
-        if (n > 0) std::memcpy(wide.data(), bytes.data() + 2, n * 2);
-        return nlohmann::wide_to_utf8(wide);
+        std::string utf8;
+        if (!DecodeUtf16Bom(bytes, false, utf8, error)) return "";
+        return utf8;
     }
 
     // UTF-16 BE BOM: FE FF
     if (static_cast<unsigned char>(bytes[0]) == 0xFE && static_cast<unsigned char>(bytes[1]) == 0xFF) {
-        if (((bytes.size() - 2) % 2) != 0) { error = L"UTF-16BE 文件损坏（BOM 后存在奇数孤立字节）"; return ""; }
-        std::wstring wide;
-        size_t n = (bytes.size() - 2) / 2;
-        wide.resize(n);
-        for (size_t i = 0; i < n; ++i) {
-            unsigned char hi = static_cast<unsigned char>(bytes[2 + i * 2]);
-            unsigned char lo = static_cast<unsigned char>(bytes[2 + i * 2 + 1]);
-            wide[i] = static_cast<wchar_t>((hi << 8) | lo);
-        }
-        return nlohmann::wide_to_utf8(wide);
+        std::string utf8;
+        if (!DecodeUtf16Bom(bytes, true, utf8, error)) return "";
+        return utf8;
     }
 
     return bytes;
@@ -192,18 +230,44 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
         }
 
         // 用稳定排序保留前面文件名排序决定的文件先后顺序，保证重复 book/lesson 时保留的那一份是确定的。
-        std::stable_sort(m_lessons.begin(), m_lessons.end(), [](const Lesson& a, const Lesson& b) {
+        auto lessonLess = [](const Lesson& a, const Lesson& b) {
             if (a.book != b.book) return a.book < b.book;
             return a.lesson < b.lesson;
-        });
-
-        // 多个文件里出现相同 book/lesson 时只保留第一份，避免下拉框出现重复课程。
-        m_lessons.erase(std::unique(m_lessons.begin(), m_lessons.end(),
-            [](const Lesson& a, const Lesson& b) {
-                return a.book == b.book && a.lesson == b.lesson;
-            }), m_lessons.end());
+        };
+        auto dedupLessons = [this]() {
+            m_lessons.erase(std::unique(m_lessons.begin(), m_lessons.end(),
+                [](const Lesson& a, const Lesson& b) {
+                    return a.book == b.book && a.lesson == b.lesson;
+                }), m_lessons.end());
+        };
+        // 原地稳定插入排序：不申请额外内存，且能保持文件顺序决定的重复课程取舍。
+        auto stableInsertionSortLessons = [&]() {
+            for (size_t i = 1; i < m_lessons.size(); ++i) {
+                Lesson moving = std::move(m_lessons[i]);
+                size_t j = i;
+                while (j > 0 && lessonLess(moving, m_lessons[j - 1])) {
+                    m_lessons[j] = std::move(m_lessons[j - 1]);
+                    --j;
+                }
+                m_lessons[j] = std::move(moving);
+            }
+        };
+        try {
+            std::stable_sort(m_lessons.begin(), m_lessons.end(), lessonLess);
+            dedupLessons();
+        } catch (...) {
+            // stable_sort 需要额外缓冲，内存不足时不能把前面已成功加载的全部教材清空。
+            // 退回到不额外分配内存的原地稳定排序，并保留去重结果；即使备用排序也失败，也保留现有课程。
+            try {
+                stableInsertionSortLessons();
+                dedupLessons();
+                addWarning(L"教材排序", L"稳定排序内存不足，已使用备用排序");
+            } catch (...) {
+                addWarning(L"教材排序", L"排序失败，已保留未排序课程");
+            }
+        }
     } catch (...) {
-        // 枚举/分配/排序任一阶段异常都不能逃出启动路径。
+        // 枚举/分配/排序任一阶段异常都不能逃出启动路径；排序阶段已单独兜底，这里只处理更早的异常。
         try { m_lessons.clear(); } catch (...) {}
         return false;
     }
@@ -212,9 +276,10 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
 
 std::vector<int> BookManager::BookNumbers() const {
     std::vector<int> nums;
-    for (const auto& l : m_lessons) {
-        if (nums.empty() || nums.back() != l.book) nums.push_back(l.book);
-    }
+    nums.reserve(16);
+    for (const auto& l : m_lessons) nums.push_back(l.book);
+    std::sort(nums.begin(), nums.end());
+    nums.erase(std::unique(nums.begin(), nums.end()), nums.end());
     return nums;
 }
 
@@ -223,6 +288,8 @@ std::vector<int> BookManager::LessonNumbersForBook(int book) const {
     for (const auto& l : m_lessons) {
         if (l.book == book) nums.push_back(l.lesson);
     }
+    std::sort(nums.begin(), nums.end());
+    nums.erase(std::unique(nums.begin(), nums.end()), nums.end());
     return nums;
 }
 

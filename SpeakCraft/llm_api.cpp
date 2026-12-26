@@ -257,14 +257,16 @@ LlmModelKind DetectModelKind(const LlmConfig& cfg) {
  // 多模态模型常见关键字（补充了 llava / minicpm-o / audio 等常见命名）。
  // 4o/4v 较短，按模型名分隔符边界匹配，避免普通模型名中偶然出现这两个字符被误判。
  if (ContainsAny(m, {L"omni", L"audio", L"vision", L"realtime", L"gemini",
- L"pixtral", L"llava", L"minicpm-o", L"internvl", L"step-audio", L"qvq", L"molmo", L"video"}) ||
+ L"pixtral", L"llava", L"minicpm-o", L"minicpm-v", L"internvl", L"deepseek-vl",
+ L"step-audio", L"qvq", L"molmo", L"video"}) ||
  ContainsModelToken(m, L"vl") || ContainsModelToken(m, L"4o") || ContainsModelToken(m, L"4v")) {
  return LlmModelKind::Multimodal;
  }
  return LlmModelKind::Text;
 }
 
-LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt) {
+LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt, bool* requestAttempted) {
+ if (requestAttempted) *requestAttempted = false;
  LlmResult result;
  if (cfg.apiKey.empty()) {
  result.error = L"大模型 API Key 未配置，请到“设置”中填写";
@@ -306,6 +308,7 @@ LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt) {
  }
 
  // 到这里还没发出任何网络请求；上面本地构造失败时 mayHaveBeenBilled 保持 false，调用方会退还额度。
+ if (requestAttempted) *requestAttempted = true;
  HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs);
  ParseCompletionResponse(http, L"大模型", result);
  return result;
@@ -313,8 +316,13 @@ LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt) {
 
 LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
  const std::string& audioBase64,
- const std::vector<std::wstring>& history) {
+ const std::vector<std::wstring>& history, bool* requestAttempted) {
+ if (requestAttempted) *requestAttempted = false;
  LlmResult result;
+ std::wstring url;
+ std::vector<std::pair<std::string, std::string>> headers;
+ std::string body;
+ try {
  if (cfg.apiKey.empty()) {
  result.error = L"大模型 API Key 未配置，请到“设置”中填写";
  return result;
@@ -333,10 +341,6 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
  return result;
  }
 
- std::wstring url;
- std::vector<std::pair<std::string, std::string>> headers;
- std::string body;
- try {
   url = NormalizeEndpoint(cfg.endpoint);
   if (IsInsecureRemoteUrl(url)) {
    result.error = L"大模型接口地址是明文 http://，会明文传输 API Key 和录音；请改用 https:// 地址。";
@@ -382,6 +386,7 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
  }
 
  // 到这里还没发出任何网络请求；上面本地构造失败时 mayHaveBeenBilled 保持 false，调用方会退还额度。
+ if (requestAttempted) *requestAttempted = true;
  HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs);
  ParseCompletionResponse(http, L"多模态大模型", result);
  return result;

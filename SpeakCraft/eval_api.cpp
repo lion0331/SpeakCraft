@@ -136,13 +136,15 @@ namespace
    BCRYPT_ALG_HANDLE h = nullptr;
    ~AlgGuard() { if (h) ::BCryptCloseAlgorithmProvider(h, 0); }
   } algGuard;
+  ULONG hashObjLen = 0;
+  ULONG propResult = 0;
+  // CNG 要求 pbHashObject 缓冲区在哈希句柄销毁前持续有效；必须声明在 HashGuard 之前，
+  // 这样按逆序析构时先销毁哈希句柄，再释放对象缓冲区。
+  std::vector<uint8_t> hashObjBuf;
   struct HashGuard {
    BCRYPT_HASH_HANDLE h = nullptr;
    ~HashGuard() { if (h) ::BCryptDestroyHash(h); }
   } hashGuard;
-  ULONG hashObjLen = 0;
-  ULONG propResult = 0;
-  std::vector<uint8_t> hashObjBuf;
   const ULONG hashOutLen = 20;
   outHash.assign(hashOutLen, 0);
 
@@ -395,12 +397,32 @@ namespace
    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
    if (b == e || e - b > 64) return false;
-   const std::string t = s.substr(b, e - b);
-   if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) return false;
+   // 手工校验十进制数字语法，拒绝十六进制、inf/nan、嵌入 NUL 和任何未消费字符；
+   // 不能只依赖 strtod 的结束指针，因为含嵌入 NUL 的字符串会提前截断。
+   size_t p = b;
+   if (s[p] == '+' || s[p] == '-') ++p;
+   bool hasDigit = false;
+   while (p < e && s[p] >= '0' && s[p] <= '9') { ++p; hasDigit = true; }
+   if (p < e && s[p] == '.')
+   {
+    ++p;
+    while (p < e && s[p] >= '0' && s[p] <= '9') { ++p; hasDigit = true; }
+   }
+   if (!hasDigit) return false;
+   if (p < e && (s[p] == 'e' || s[p] == 'E'))
+   {
+    ++p;
+    if (p < e && (s[p] == '+' || s[p] == '-')) ++p;
+    bool hasExpDigit = false;
+    while (p < e && s[p] >= '0' && s[p] <= '9') { ++p; hasExpDigit = true; }
+    if (!hasExpDigit) return false;
+   }
+   if (p != e) return false;
+   const std::string t(s.data() + b, e - b);
    char* end = nullptr;
    errno = 0;
    const double d = std::strtod(t.c_str(), &end);
-   if (errno == ERANGE || !end || end == t.c_str() || *end != '\0' || !std::isfinite(d))
+   if (errno == ERANGE || !end || end != t.c_str() + t.size() || !std::isfinite(d))
     return false;
    out = d;
    return true;
@@ -439,7 +461,7 @@ namespace
    char* end = nullptr;
    errno = 0;
    const long long n = std::strtoll(t.c_str(), &end, 10);
-   if (errno != ERANGE && end && end != t.c_str() && *end == '\0' &&
+   if (errno != ERANGE && end && end == t.c_str() + t.size() &&
        n >= INT_MIN && n <= INT_MAX)
     return static_cast<int>(n);
   }
@@ -1628,158 +1650,197 @@ bool IsValidPcmWavForEval(const std::vector<uint8_t>& wav)
 EvalResult EvaluateSpeech(const EvalConfig& cfg,
                           const std::wstring& appIdStr,
                           const std::wstring& refText,
-                          const std::vector<uint8_t>& wavData)
+                          const std::vector<uint8_t>& wavData,
+                          bool* requestAttempted)
 {
  EvalResult res{};
+ if (requestAttempted) *requestAttempted = false;
 
- // 目前只实现了腾讯智聆新版 WebSocket 协议；不支持的 provider 明确拒绝，避免误调用。
- if (!cfg.provider.empty() && cfg.provider != L"tencent_soen" && cfg.provider != L"tencent")
- {
-  res.error = L"暂不支持的评测服务商：" + cfg.provider + L"（当前仅支持 tencent_soen）";
-  return res;
- }
+ auto setErrorSafe = [&res](const wchar_t* base, const char* detail) {
+  try
+  {
+   std::wstring msg = base ? base : L"";
+   if (detail && *detail) msg += L"（" + Utf8ToWide(detail) + L"）";
+   res.error = std::move(msg);
+  }
+  catch (...)
+  {
+   try { res.error = base ? base : L""; } catch (...) {}
+  }
+ };
 
  unsigned long long appId = 0;
+ std::wstring hostW;
+ INTERNET_PORT evalPort = INTERNET_DEFAULT_HTTPS_PORT;
+ // 界面可分别配置评测超时；这里只做基本下限保护（10 秒），真实等待时间与设置一致。
+ DWORD timeout = cfg.timeoutMs > 0 ? static_cast<DWORD>(cfg.timeoutMs) : 60000;
+ if (timeout < 10000) timeout = 10000;
+ std::string pathAndQuery;
+ bool billed = false;
+
+ try
  {
-  std::string appIdU8 = WideToUtf8(appIdStr);
-  // 去除首尾空白，要求整串为纯数字，避免 std::stoull("123abc") 静默接受。
-  size_t b = 0, e = appIdU8.size();
-  while (b < e && std::isspace(static_cast<unsigned char>(appIdU8[b]))) ++b;
-  while (e > b && std::isspace(static_cast<unsigned char>(appIdU8[e - 1]))) --e;
-  if (b == e)
+  // 校验、AppId 解析、参数构造、签名等全部本地准备都放在 try 内：
+  // 此阶段尚未发出任何网络请求，若抛异常必须按“未计费”返回，避免调用方误保留额度。
+  // 目前只实现了腾讯智聆新版 WebSocket 协议；不支持的 provider 明确拒绝，避免误调用。
+  if (!cfg.provider.empty() && cfg.provider != L"tencent_soen" && cfg.provider != L"tencent")
+  {
+   res.error = L"暂不支持的评测服务商：" + cfg.provider + L"（当前仅支持 tencent_soen）";
+   return res;
+  }
+
+  {
+   std::string appIdU8 = WideToUtf8(appIdStr);
+   // 去除首尾空白，要求整串为纯数字，避免 std::stoull("123abc") 静默接受。
+   size_t b = 0, e = appIdU8.size();
+   while (b < e && std::isspace(static_cast<unsigned char>(appIdU8[b]))) ++b;
+   while (e > b && std::isspace(static_cast<unsigned char>(appIdU8[e - 1]))) --e;
+   if (b == e)
+   {
+    res.error = L"AppId不能为空";
+    return res;
+   }
+   bool allDigits = true;
+   for (size_t i = b; i < e; ++i)
+   {
+    if (!std::isdigit(static_cast<unsigned char>(appIdU8[i]))) { allDigits = false; break; }
+   }
+   if (!allDigits)
+   {
+    res.error = L"AppId格式错误，必须是数字";
+    return res;
+   }
+   try
+   {
+    appId = std::stoull(appIdU8.substr(b, e - b));
+   }
+   catch (...)
+   {
+    res.error = L"AppId格式错误，必须是数字";
+    return res;
+   }
+  }
+
+  if (wavData.size() <= 44)
+  {
+   res.error = L"wav音频数据为空或太短";
+   return res;
+  }
+  if (!IsValidPcmWavForEval(wavData))
+  {
+   res.error = L"wav音频数据格式无效（需要 PCM WAV，且包含完整的 fmt/data 块）";
+   return res;
+  }
+  if (appId == 0)
   {
    res.error = L"AppId不能为空";
    return res;
   }
-  bool allDigits = true;
-  for (size_t i = b; i < e; ++i)
+  if (cfg.secretId.empty() || cfg.secretKey.empty())
   {
-   if (!std::isdigit(static_cast<unsigned char>(appIdU8[i]))) { allDigits = false; break; }
-  }
-  if (!allDigits)
-  {
-   res.error = L"AppId格式错误，必须是数字";
+   res.error = L"SecretId/SecretKey未配置";
    return res;
   }
-  try
+
+  std::string refTextU8 = WideToUtf8(refText);
+  std::string voiceId = GenerateUuid();
+  uint64_t ts = static_cast<uint64_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+  uint64_t expired = ts + 3600; // 官方要求 expired - timestamp 小于 90 天。
+
+  ParamMap params;
+  params["secretid"] = WideToUtf8(cfg.secretId);
+  params["timestamp"] = std::to_string(ts);
+  params["expired"] = std::to_string(expired);
+  params["nonce"] = GenerateNonce();
+  params["server_engine_type"] = ServerEngineTypeToString(cfg.serverEngineType);
+  params["voice_id"] = voiceId;
+  params["voice_format"] = "1"; // 1:wav
+  params["eval_mode"] = std::to_string(cfg.evalMode);
+  params["score_coeff"] = FormatScoreCoeff(1.0);
+  params["rec_mode"] = "1"; // 录音模式：一次性发送完整音频
+  params["sentence_info_enabled"] = "1"; // 同步返回评测中间/最终结果
+  if (!refTextU8.empty()) params["ref_text"] = refTextU8;
+
+  bool endpointValid = true;
+  hostW = WsHostFromEndpoint(cfg.endpoint, &evalPort, &endpointValid);
+  if (!endpointValid)
   {
-   appId = std::stoull(appIdU8.substr(b, e - b));
-  }
-  catch (...)
-  {
-   res.error = L"AppId格式错误，必须是数字";
+   res.error = L"评测接口地址格式错误，应填写主机名、主机名:端口或 https://主机名[:端口]（端口 1~65535），且不能包含账号信息或非 https:// 协议。";
    return res;
   }
- }
+  std::string host = WideToUtf8(hostW);
+  // 默认 443 端口时签名 host 不含端口；自定义非 443 端口按标准 HTTP Host 头带上 :port。
+  // IPv6 字面量在 Host 头（以及签名原文）中必须带方括号，避免与 WinHTTP 实际发送的 Host 不一致。
+  if (host.find(':') != std::string::npos && (host.empty() || host.front() != '['))
+  {
+   host = "[" + host + "]";
+  }
+  if (evalPort != INTERNET_DEFAULT_HTTPS_PORT)
+  {
+   host += ":" + std::to_string(evalPort);
+  }
+  const std::string path = "/soe/api";
 
- if (wavData.size() <= 44)
- {
-  res.error = L"wav音频数据为空或太短";
-  return res;
- }
- if (!IsValidPcmWavForEval(wavData))
- {
-  res.error = L"wav音频数据格式无效（需要 PCM WAV，且包含完整的 fmt/data 块）";
-  return res;
- }
- if (appId == 0)
- {
-  res.error = L"AppId不能为空";
-  return res;
- }
- if (cfg.secretId.empty() || cfg.secretKey.empty())
- {
-  res.error = L"SecretId/SecretKey未配置";
-  return res;
- }
+  // 生成签名时不对参数做 URL 编码；实际请求时才对 key/value 做 URL 编码。
+  std::string signSource = BuildSignSource(host, path, appId, params);
+  std::wstring signDiag;
+  std::string signatureRaw = HmacSha1Base64(WideToUtf8(cfg.secretKey), signSource, &signDiag);
+  if (signatureRaw.empty())
+  {
+   res.error = L"签名计算失败";
+   if (!signDiag.empty()) res.error += L"：" + signDiag;
+   return res;
+  }
+  params["signature"] = signatureRaw;
 
- std::string refTextU8 = WideToUtf8(refText);
- std::string voiceId = GenerateUuid();
- uint64_t ts = static_cast<uint64_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
- uint64_t expired = ts + 3600; // 官方要求 expired - timestamp 小于 90 天。
+  std::ostringstream qs;
+  bool first = true;
+  for (const auto& p : params)
+  {
+   if (!first) qs << "&";
+   first = false;
+   qs << p.first << "=" << UrlEncode(p.second);
+  }
 
- ParamMap params;
- params["secretid"] = WideToUtf8(cfg.secretId);
- params["timestamp"] = std::to_string(ts);
- params["expired"] = std::to_string(expired);
- params["nonce"] = GenerateNonce();
- params["server_engine_type"] = ServerEngineTypeToString(cfg.serverEngineType);
- params["voice_id"] = voiceId;
- params["voice_format"] = "1"; // 1:wav
- params["eval_mode"] = std::to_string(cfg.evalMode);
- params["score_coeff"] = FormatScoreCoeff(1.0);
- params["rec_mode"] = "1"; // 录音模式：一次性发送完整音频
- params["sentence_info_enabled"] = "1"; // 同步返回评测中间/最终结果
- if (!refTextU8.empty()) params["ref_text"] = refTextU8;
-
- INTERNET_PORT evalPort = INTERNET_DEFAULT_HTTPS_PORT;
- bool endpointValid = true;
- std::wstring hostW = WsHostFromEndpoint(cfg.endpoint, &evalPort, &endpointValid);
- if (!endpointValid)
- {
-  res.error = L"评测接口地址格式错误，应填写主机名、主机名:端口或 https://主机名[:端口]（端口 1~65535），且不能包含账号信息或非 https:// 协议。";
-  return res;
- }
- std::string host = WideToUtf8(hostW);
- // 默认 443 端口时签名 host 不含端口；自定义非 443 端口按标准 HTTP Host 头带上 :port。
- // IPv6 字面量在 Host 头（以及签名原文）中必须带方括号，避免与 WinHTTP 实际发送的 Host 不一致。
- if (host.find(':') != std::string::npos && (host.empty() || host.front() != '['))
- {
-  host = "[" + host + "]";
- }
- if (evalPort != INTERNET_DEFAULT_HTTPS_PORT)
- {
-  host += ":" + std::to_string(evalPort);
- }
- const std::string path = "/soe/api";
-
- // 生成签名时不对参数做 URL 编码；实际请求时才对 key/value 做 URL 编码。
- std::string signSource = BuildSignSource(host, path, appId, params);
- std::wstring signDiag;
- std::string signatureRaw = HmacSha1Base64(WideToUtf8(cfg.secretKey), signSource, &signDiag);
- if (signatureRaw.empty())
- {
-  res.error = L"签名计算失败";
-  if (!signDiag.empty()) res.error += L"：" + signDiag;
-  return res;
- }
- params["signature"] = signatureRaw;
-
- std::ostringstream qs;
- bool first = true;
- for (const auto& p : params)
- {
-  if (!first) qs << "&";
-  first = false;
-  qs << p.first << "=" << UrlEncode(p.second);
- }
-
- std::string pathAndQuery = path + "/" + std::to_string(appId) + "?" + qs.str();
-
- // 界面可分别配置评测超时；这里只做基本下限保护（10 秒），真实等待时间与设置一致。
- DWORD timeout = cfg.timeoutMs > 0 ? static_cast<DWORD>(cfg.timeoutMs) : 60000;
- if (timeout < 10000) timeout = 10000;
-
- bool billed = false;
- try
- {
-  res = SoeWebSocketEvaluate(hostW, Utf8ToWide(pathAndQuery), wavData, timeout, evalPort, billed);
+  pathAndQuery = path + "/" + std::to_string(appId) + "?" + qs.str();
  }
  catch (const std::exception& e)
  {
-  // 音频发出后若发生内存分配等异常，也必须按“可能已计费”处理，避免误退额度。
   res = EvalResult{};
-  res.mayHaveBeenBilled = billed;
-  res.error = L"评测过程发生异常，请重试。";
-  const char* what = e.what();
-  if (what && *what) res.error += L"（" + Utf8ToWide(what) + L"）";
+  res.mayHaveBeenBilled = false;
+  if (requestAttempted) *requestAttempted = false;
+  setErrorSafe(L"评测准备过程发生异常，请重试。", e.what());
   return res;
  }
  catch (...)
  {
   res = EvalResult{};
+  res.mayHaveBeenBilled = false;
+  if (requestAttempted) *requestAttempted = false;
+  setErrorSafe(L"评测准备过程发生未知异常，请重试。", nullptr);
+  return res;
+ }
+
+ try
+ {
+  res = SoeWebSocketEvaluate(hostW, Utf8ToWide(pathAndQuery), wavData, timeout, evalPort, billed);
+  if (requestAttempted) *requestAttempted = billed;
+ }
+ catch (const std::exception& e)
+ {
+  // 音频发出后若发生内存分配等异常，也必须按“可能已计费”处理，避免误退额度。
+  if (requestAttempted) *requestAttempted = billed;
+  res = EvalResult{};
   res.mayHaveBeenBilled = billed;
-  res.error = L"评测过程发生未知异常，请重试。";
+  setErrorSafe(L"评测过程发生异常，请重试。", e.what());
+  return res;
+ }
+ catch (...)
+ {
+  if (requestAttempted) *requestAttempted = billed;
+  res = EvalResult{};
+  res.mayHaveBeenBilled = billed;
+  setErrorSafe(L"评测过程发生未知异常，请重试。", nullptr);
   return res;
  }
  if (!res.success) return res;
