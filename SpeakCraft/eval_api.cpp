@@ -455,16 +455,35 @@ namespace
   }
  }
 
- // 空对象 {} 或只有无关字段的 result 不能当成 0 分成功结果。
+ // 空对象 {}、字段值为 null/字符串/数组等无效类型，都不能当成 0 分成功结果。
  bool HasScoringFields(const nlohmann::json& obj)
  {
   if (!obj.is_object()) return false;
-  static const char* const kFields[] = {
-   "PronAccuracy", "PronFluency", "PronCompletion", "SuggestedScore", "Words"
+  static const char* const kScoreFields[] = {
+   "PronAccuracy", "PronFluency", "PronCompletion", "SuggestedScore"
   };
-  for (const char* key : kFields)
+  for (const char* key : kScoreFields)
   {
-   if (obj.contains(key)) return true;
+   double v = 0.0;
+   if (ReadNumber(obj, key, v)) return true;
+  }
+  if (!obj.contains("Words")) return false;
+  const auto& words = obj["Words"];
+  if (!words.is_array() || words.size() == 0) return false;
+  for (size_t i = 0; i < words.size(); ++i)
+  {
+   const auto& w = words[i];
+   if (!w.is_object()) continue;
+   double v = 0.0;
+   if (ReadNumber(w, "PronAccuracy", v) || ReadNumber(w, "PronFluency", v) ||
+       ReadNumber(w, "PronCompletion", v))
+    return true;
+   if (w.contains("Word"))
+   {
+    const auto& word = w["Word"];
+    if (word.is_number()) return true;
+    if (word.is_string() && !word.get<std::string>().empty()) return true;
+   }
   }
   return false;
  }
@@ -782,7 +801,12 @@ namespace
 
    const int finalFlag = ReadIntField(j, "final", 0);
    const bool hasExplicitCode = j.contains("code") && !j["code"].is_null();
-   const bool hasMessageText = j.contains("message") && j["message"].is_string();
+   bool hasMessageText = false;
+   if (j.contains("message") && j["message"].is_string())
+   {
+    const std::string msg = j["message"].get<std::string>();
+    hasMessageText = msg.find_first_not_of(" \t\r\n") != std::string::npos;
+   }
 
    // 官方消息通常带 code，但兼容帧可能省略 code 或把数字写成字符串；
    // 只有明确存在且非 0 的 code 才表示错误。
@@ -1025,10 +1049,18 @@ namespace
   };
   auto applyRemainingTimeout = [&]() -> bool {
    const DWORD rem = remainingRecvTimeoutMs();
-   if (rem == 0) return false;
+   if (rem == 0)
+   {
+    if (res.error.empty()) res.error = L"评测超时，已到总截止时间";
+    return false;
+   }
    // 每次接收前按总截止时间收紧超时，避免慢分片/中间帧把总耗时拖到超出配置值。
-   ::WinHttpSetTimeouts(hSession, rem, rem, rem, rem);
-   ::WinHttpSetTimeouts(hRequest, rem, rem, rem, rem);
+   if (!::WinHttpSetTimeouts(hSession, rem, rem, rem, rem) ||
+       !::WinHttpSetTimeouts(hRequest, rem, rem, rem, rem))
+   {
+    res.error = L"收紧网络超时失败，错误码 " + std::to_wstring(::GetLastError());
+    return false;
+   }
    return true;
   };
 
@@ -1077,12 +1109,20 @@ namespace
    goto cleanup;
   }
 
-  ::WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+  if (!::WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs))
+  {
+   res.error = L"设置请求超时失败，错误码 " + std::to_wstring(::GetLastError());
+   goto cleanup;
+  }
 
   // WebSocket 握手不应自动跟随重定向。
   {
    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-   ::WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+   if (!::WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy)))
+   {
+    res.error = L"禁用 HTTP 重定向失败，错误码 " + std::to_wstring(::GetLastError());
+    goto cleanup;
+   }
   }
 
   // 必须先把请求标记为 WebSocket 升级，再发送请求。
@@ -1147,11 +1187,12 @@ namespace
    std::string handshakeText;
    while (!hs.failed && !hs.okSeen && !hs.hasResult && !hs.finalSeen)
    {
-    if (::GetTickCount64() >= totalDeadline || !applyRemainingTimeout())
+    if (::GetTickCount64() >= totalDeadline)
     {
      res.error = L"评测握手超时，未在设定总时长内收到服务端确认";
      goto cleanup;
     }
+    if (!applyRemainingTimeout()) goto cleanup;
     BYTE buf[8192] = {};
     DWORD bytesRead = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
@@ -1193,6 +1234,22 @@ namespace
     res.error = L"WebSocket 握手未收到服务端确认（连接被关闭）";
     goto cleanup;
    }
+   // 若握手帧本身已携带评测结果或 final 标记，需要合并到结果状态；
+   // 否则后续会继续发送音频并等待一个可能永远不会再来的最终帧。
+   if (hs.hasResult)
+   {
+    rx.lastResult = hs.lastResult;
+    rx.lastResultRaw = std::move(hs.lastResultRaw);
+    rx.hasResult = true;
+    rx.resultParseError = false;
+    rx.error.clear();
+   }
+   if (hs.finalSeen) rx.finalSeen = true;
+   if (hs.resultParseError && !rx.hasResult)
+   {
+    rx.resultParseError = true;
+    if (rx.error.empty()) rx.error = hs.error;
+   }
    // 若服务端把握手 JSON 和后续帧合并在同一条消息里，把剩余完整 JSON 转入结果状态，避免丢弃。
    std::string extra;
    while (ExtractJsonObject(handshakeText, extra))
@@ -1213,6 +1270,7 @@ namespace
    }
   }
 
+  if (!rx.finalSeen)
   {
    // 录音识别模式（rec_mode=1）要求把整段音频作为一个 binary message 一次性发送。
    // 官方 SDK 也是直接发送完整音频；不要拆成多条消息，否则可能触发 4000/4011 错误。
@@ -1254,11 +1312,12 @@ namespace
    for (;;)
    {
     if (rx.finalSeen) break;
-    if (::GetTickCount64() >= totalDeadline || !applyRemainingTimeout())
+    if (::GetTickCount64() >= totalDeadline)
     {
      res.error = L"接收评测结果超时（超过设定的总超时时间）";
      goto cleanup;
     }
+    if (!applyRemainingTimeout()) goto cleanup;
     BYTE buf[65536] = {};
     DWORD bytesRead = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;

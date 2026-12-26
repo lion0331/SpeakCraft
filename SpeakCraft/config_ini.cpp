@@ -147,6 +147,7 @@ std::wstring GetIniString(const wchar_t* section, const wchar_t* key, const std:
  // 用哨兵默认值区分“键不存在”和“键存在但值为空”：后者返回空串，而不是被误当成缺失回落到默认值。
  static const wchar_t kMissing[] = L"\x1F__SPEAKCRAFT_INI_MISSING__";
  const std::wstring iniPath = GetIniPath();
+ if (iniPath.empty()) return def; // exe 目录不可用时避免回落到盘符根目录
  DWORD size = (std::max)(kConfigInitialChars, static_cast<DWORD>(std::wcslen(kMissing) + 2));
  for (;;) {
   std::wstring buf(size, L'\0');
@@ -181,6 +182,7 @@ IniIntState ReadIniIntValue(const wchar_t* section, const wchar_t* key, int& out
  // 用带控制字符的哨兵默认值区分“键不存在”和“键存在但为空值”。
  static const wchar_t kMissing[] = L"\x1F__SPEAKCRAFT_INI_MISSING__";
  const std::wstring iniPath = GetIniPath();
+ if (iniPath.empty()) return IniIntState::Missing;
  DWORD size = 128;
  std::wstring text;
  for (;;) {
@@ -234,6 +236,7 @@ void FlushIniCache(const std::wstring& path) {
 
 bool SetIniStringToPath(const std::wstring& path, const wchar_t* section, const wchar_t* key,
  const std::wstring& value, bool flush) {
+ if (path.empty()) return false;
  if (::WritePrivateProfileStringW(section, key, Trim(value).c_str(), path.c_str()) == FALSE) return false;
  if (flush) FlushIniCache(path);
  return true;
@@ -241,6 +244,7 @@ bool SetIniStringToPath(const std::wstring& path, const wchar_t* section, const 
 
 bool SetIniIntToPath(const std::wstring& path, const wchar_t* section, const wchar_t* key,
  int value, bool flush) {
+ if (path.empty()) return false;
  wchar_t buf[32] = {};
  _snwprintf_s(buf, _TRUNCATE, L"%d", value);
  if (::WritePrivateProfileStringW(section, key, buf, path.c_str()) == FALSE) return false;
@@ -307,7 +311,9 @@ std::wstring GetExeDir() {
 }
 
 std::wstring GetIniPath() {
- return GetExeDir() + L"\\SpeakCraft.ini";
+ const std::wstring dir = GetExeDir();
+ if (dir.empty()) return L"";
+ return dir + L"\\SpeakCraft.ini";
 }
 
 void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
@@ -330,6 +336,10 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
  // 评测至少保留 30 秒接收窗口；旧版单字段默认 15 秒会迁移到 60 秒，避免 15 秒录音评测被过早中断。
  if (eval.timeoutMs < 30000) eval.timeoutMs = 60000;
  if (eval.timeoutMs > 300000) eval.timeoutMs = 300000;
+ eval.serverEngineType = GetIniInt(L"eval", L"server_engine_type", 2);
+ if (eval.serverEngineType != 1 && eval.serverEngineType != 2) eval.serverEngineType = 2;
+ eval.evalMode = GetIniInt(L"eval", L"eval_mode", 1);
+ if (eval.evalMode != 1) eval.evalMode = 1;
 
  // 历史版本曾写入 REST API 域名；新版智聆口语评测统一使用 WebSocket 域名。
  if (eval.endpoint == L"soe.tencentcloudapi.com" ||
@@ -381,6 +391,7 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
  // 先在同目录临时副本上逐项写入，全部成功后再原子替换正式 INI，避免中途失败留下新旧混合配置。
  // 临时文件名每次唯一，避免 Profile API 按路径缓存了上一次已替换/删除的临时文件而写入失败。
  const std::wstring iniPath = GetIniPath();
+ if (iniPath.empty()) return false;
  static LONG s_tempSeq = 0;
  const LONG seq = ::InterlockedIncrement(&s_tempSeq);
  const std::wstring tempPath = iniPath + L".tmp." +
@@ -391,7 +402,10 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
  const bool existed = attrs != INVALID_FILE_ATTRIBUTES;
  if (existed) {
   ::DeleteFileW(tempPath.c_str());
-  if (!::CopyFileW(iniPath.c_str(), tempPath.c_str(), FALSE)) return false;
+  if (!::CopyFileW(iniPath.c_str(), tempPath.c_str(), FALSE)) {
+   ::DeleteFileW(tempPath.c_str()); // CopyFile 失败也可能留下部分临时文件
+   return false;
+  }
  } else {
   ::DeleteFileW(tempPath.c_str());
  }
@@ -426,6 +440,8 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
   writeString(L"eval", L"version", eval.version);
   writeString(L"eval", L"region", eval.region);
   writeInt(L"eval", L"timeout_ms", eval.timeoutMs);
+  writeInt(L"eval", L"server_engine_type", eval.serverEngineType);
+  writeInt(L"eval", L"eval_mode", eval.evalMode);
 
   writeSecret(L"llm", L"api_key", storedLlmKey, skipLlmKey, clearLlmKey);
   writeString(L"llm", L"endpoint", llm.endpoint);
@@ -510,16 +526,16 @@ void RefundLlm() {
 
 int GetEvalUsedToday() {
  ScopedQuotaLock lock;
- if (lock.Locked()) ResetUsageIfNeeded();
+ if (!lock.Locked() || !ResetUsageIfNeeded()) return -1;
  int used = 0;
- return ReadQuotaCount(L"eval_count", used) ? used : 0;
+ return ReadQuotaCount(L"eval_count", used) ? used : -1;
 }
 
 int GetLlmUsedToday() {
  ScopedQuotaLock lock;
- if (lock.Locked()) ResetUsageIfNeeded();
+ if (!lock.Locked() || !ResetUsageIfNeeded()) return -1;
  int used = 0;
- return ReadQuotaCount(L"llm_count", used) ? used : 0;
+ return ReadQuotaCount(L"llm_count", used) ? used : -1;
 }
 
 bool ConfigHasDecryptFailure() {
@@ -532,16 +548,26 @@ bool ConfigUsageResetFailed() {
 
 std::wstring GetUsageText(const Limits& limits) {
  // 同一把跨进程配额锁内一次读出两项计数，避免两次加锁之间另一实例/后台线程修改导致快照不一致。
+ // 计数损坏或跨日清零失败时显示“?”，与预扣路径 fail-closed 保持一致，避免把损坏误显示成 0 次。
+ bool evalOk = false;
+ bool llmOk = false;
  int evalUsed = 0;
  int llmUsed = 0;
  {
   ScopedQuotaLock lock;
-  if (lock.Locked()) ResetUsageIfNeeded();
-  if (!ReadQuotaCount(L"eval_count", evalUsed)) evalUsed = 0;
-  if (!ReadQuotaCount(L"llm_count", llmUsed)) llmUsed = 0;
+  if (lock.Locked() && ResetUsageIfNeeded()) {
+   evalOk = ReadQuotaCount(L"eval_count", evalUsed);
+   llmOk = ReadQuotaCount(L"llm_count", llmUsed);
+  }
  }
+ wchar_t evalBuf[24] = {};
+ wchar_t llmBuf[24] = {};
+ if (evalOk) _snwprintf_s(evalBuf, _TRUNCATE, L"%d", evalUsed);
+ else { evalBuf[0] = L'?'; evalBuf[1] = L'\0'; }
+ if (llmOk) _snwprintf_s(llmBuf, _TRUNCATE, L"%d", llmUsed);
+ else { llmBuf[0] = L'?'; llmBuf[1] = L'\0'; }
  wchar_t buf[160] = {};
- _snwprintf_s(buf, _TRUNCATE, L"评测 %d/%d · 大模型 %d/%d",
-  evalUsed, limits.dailyEvalLimit, llmUsed, limits.dailyLlmLimit);
+ _snwprintf_s(buf, _TRUNCATE, L"评测 %ls/%d · 大模型 %ls/%d",
+  evalBuf, limits.dailyEvalLimit, llmBuf, limits.dailyLlmLimit);
  return buf;
 }

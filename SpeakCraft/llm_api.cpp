@@ -58,8 +58,21 @@ std::wstring NormalizeEndpoint(const std::wstring& endpoint) {
  while (!path.empty() && path.back() == L'/') path.pop_back();
 
  const std::wstring lowerPath = ToLower(path);
- const std::wstring lowerBase = ToLower(base);
- const bool isDashScope = lowerBase.find(L"dashscope.aliyuncs.com") != std::wstring::npos;
+ // 精确比较主机名（去掉 userinfo/端口，IPv6 保留方括号形式），避免 evil-dashscope.aliyuncs.com.evil 之类后缀误匹配。
+ std::wstring hostPort = base;
+ const size_t baseScheme = hostPort.find(L"://");
+ if (baseScheme != std::wstring::npos) hostPort = hostPort.substr(baseScheme + 3);
+ const size_t atPos = hostPort.rfind(L'@');
+ if (atPos != std::wstring::npos) hostPort = hostPort.substr(atPos + 1);
+ std::wstring host;
+ if (!hostPort.empty() && hostPort.front() == L'[') {
+  const size_t close = hostPort.find(L']');
+  host = (close == std::wstring::npos) ? hostPort : hostPort.substr(0, close + 1);
+ } else {
+  const size_t colon = hostPort.find(L':');
+  host = (colon == std::wstring::npos) ? hostPort : hostPort.substr(0, colon);
+ }
+ const bool isDashScope = ToLower(host) == L"dashscope.aliyuncs.com";
 
  // 阿里云百炼 DashScope 的 OpenAI 兼容路径必须带 /compatible-mode/v1。
  // 仅当用户只填了域名/根路径时自动补全，避免把用户明确填写的其他路径拼坏。
@@ -124,7 +137,7 @@ bool ContainsModelToken(const std::wstring& lowerModel, const std::wstring& toke
 std::wstring CapHistoryText(const std::wstring& s) {
  constexpr size_t kMaxHistoryChars = 8000;
  if (s.size() <= kMaxHistoryChars) return s;
- size_t cut = kMaxHistoryChars;
+ size_t cut = kMaxHistoryChars - 1; // 末尾还要追加一个省略号，总长度不超过 8000
  if (cut > 0 && s[cut - 1] >= 0xD800 && s[cut - 1] <= 0xDBFF) --cut;
  std::wstring out = s.substr(0, cut);
  out += L"…";

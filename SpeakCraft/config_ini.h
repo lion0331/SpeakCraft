@@ -53,9 +53,10 @@ enum class QuotaStatus
 
 QuotaStatus TryConsumeEval(int dailyLimit);
 QuotaStatus TryConsumeLlm(int dailyLimit);
-// 请求在本地校验/网络/鉴权阶段失败时退还本次预扣额度。
+// 仅在确定请求尚未发出、服务端未进入计费流程时退还本次预扣额度；已经发出后的超时/断开/5xx 不退还。
 void RefundEval();
 void RefundLlm();
+// 返回今日已用次数；返回 -1 表示计数损坏、跨日重置失败或本地锁不可用。
 int GetEvalUsedToday();
 int GetLlmUsedToday();
 std::wstring GetUsageText(const Limits& limits);

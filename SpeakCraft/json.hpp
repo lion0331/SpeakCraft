@@ -241,10 +241,32 @@ private:
             char c = s[i++];
             if (c == '"') return out;
             if (c != '\\') {
+                const unsigned char uc = static_cast<unsigned char>(c);
                 // RFC 8259 禁止字符串中出现未转义的 U+0000~U+001F 控制字符。
-                if (static_cast<unsigned char>(c) < 0x20)
+                if (uc < 0x20)
                     throw std::runtime_error("json: unescaped control character in string");
-                out += c;
+                if (uc < 0x80) {
+                    out += c;
+                    continue;
+                }
+                // 校验原始 UTF-8 字节序列，拒绝孤立续字节、过长编码、代理项与超范围码点。
+                size_t need = 0;
+                uint32_t cp = 0;
+                if ((uc & 0xE0) == 0xC0) { need = 1; cp = uc & 0x1F; }
+                else if ((uc & 0xF0) == 0xE0) { need = 2; cp = uc & 0x0F; }
+                else if ((uc & 0xF8) == 0xF0) { need = 3; cp = uc & 0x07; }
+                else throw std::runtime_error("json: invalid utf-8 leading byte");
+                if (i + need > s.size()) throw std::runtime_error("json: truncated utf-8 sequence");
+                const size_t start = i - 1;
+                for (size_t k = 0; k < need; ++k) {
+                    const unsigned char cc = static_cast<unsigned char>(s[i++]);
+                    if ((cc & 0xC0) != 0x80) throw std::runtime_error("json: invalid utf-8 continuation byte");
+                    cp = (cp << 6) | (cc & 0x3F);
+                }
+                const uint32_t minCp = need == 1 ? 0x80u : (need == 2 ? 0x800u : 0x10000u);
+                if (cp < minCp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))
+                    throw std::runtime_error("json: invalid utf-8 code point");
+                out.append(s, start, 1 + need);
                 continue;
             }
             if (i >= s.size()) throw std::runtime_error("json: bad escape");

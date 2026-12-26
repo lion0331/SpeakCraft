@@ -84,10 +84,13 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
 
  auto parsePort = [](const std::wstring& text, INTERNET_PORT& port) -> bool {
   if (text.empty()) return false; // 冒号存在但缺少端口（如 host:/path、[::1]:/path）是非法 URL
-  wchar_t* end = nullptr;
-  errno = 0;
-  const unsigned long value = std::wcstoul(text.c_str(), &end, 10);
-  if (errno != 0 || !end || *end != L'\0' || value == 0 || value > 65535) return false;
+  unsigned long value = 0;
+  for (wchar_t ch : text) {
+   if (ch < L'0' || ch > L'9') return false; // 与 eval_api 的严格数字校验保持一致，不接受空白或 '+'
+   value = value * 10 + static_cast<unsigned long>(ch - L'0');
+   if (value > 65535) return false;
+  }
+  if (value == 0) return false;
   port = static_cast<INTERNET_PORT>(value);
   return true;
  };
@@ -202,7 +205,10 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
  // 在 session 上也设置超时，WinHttpConnect 的 DNS/连接阶段才会遵守传入的超时。
- ::WinHttpSetTimeouts(hSession, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
+ if (!::WinHttpSetTimeouts(hSession, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout)) {
+  result.error = L"设置网络会话超时失败, 错误码 " + std::to_wstring(::GetLastError());
+  return result;
+ }
 
  // WinHTTP 要求 IPv6 字面量在 WinHttpConnect 中带方括号；ParseUrl 内部保存不带括号的 host。
  std::wstring connectHost = parts.host;
@@ -236,18 +242,27 @@ HttpResponse HttpPost(const std::wstring& url,
  }
 
  // 请求/接收超时严格按调用方传入的配置执行；解析、连接、发送也使用同一超时。
- ::WinHttpSetTimeouts(hRequest, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
+ if (!::WinHttpSetTimeouts(hRequest, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout)) {
+  result.error = L"设置请求超时失败, 错误码 " + std::to_wstring(::GetLastError());
+  return result;
+ }
 
  // 禁止自动跟随重定向：请求携带 Authorization Bearer，POST 重定向还可能变成 GET 或泄露密钥。
  {
   DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-  ::WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+  if (!::WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
+   result.error = L"禁用 HTTP 重定向失败, 错误码 " + std::to_wstring(::GetLastError());
+   return result;
+  }
  }
 
  // 启用 WinHTTP 自动解压（Win8.1+），防止代理/服务端返回 gzip/deflate 响应时把压缩数据交给 JSON 解析。
  {
- DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
- ::WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+  DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+  if (!::WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression))) {
+   result.error = L"启用 HTTP 自动解压失败, 错误码 " + std::to_wstring(::GetLastError());
+   return result;
+  }
  }
 
  // 逐个添加调用方提供的请求头；Host 由 WinHTTP 根据连接主机生成，调用方若显式传入则覆盖。

@@ -5,6 +5,7 @@
 #include <process.h>
 
 #include <cstring>
+#include <mutex>
 #include <utility>
 
 #pragma comment(lib, "ole32.lib")
@@ -46,26 +47,49 @@ struct CoUninitGuard {
 };
 } // namespace
 
+struct WasapiRecorder::SharedState {
+    HANDLE stopEvent = nullptr; // 手动重置事件：停止信号一旦置位保持有效
+    LONG recording = 0;
+    int maxSeconds = 15;
+    mutable std::mutex mutex;   // 保护 wav / error
+    std::vector<uint8_t> wav;
+    std::wstring error;
+
+    ~SharedState() {
+        if (stopEvent) {
+            ::CloseHandle(stopEvent);
+            stopEvent = nullptr;
+        }
+    }
+};
+
+struct WasapiRecorder::ThreadContext {
+    std::shared_ptr<SharedState> state;
+};
+
 WasapiRecorder::~WasapiRecorder() {
     Stop();
-    // 等待录音线程退出；正常最多几十毫秒。若驱动卡死超过 15 秒，最后兜底结束线程，
-    // 绝不能像旧代码那样超时后直接 CloseHandle 并析构成员，否则线程继续访问 this 会造成释放后使用。
+    // 正常情况下线程会在几十毫秒内退出。极端驱动卡死超过 15 秒时，强杀线程后不再访问
+    // WasapiRecorder 本身：线程只持有 SharedState 的 shared_ptr，因此即使终止尚未彻底完成，
+    // 也不会在关闭事件或析构成员后发生释放后使用。无法回收的引用/句柄由进程退出统一回收。
     if (m_thread) {
-        if (::WaitForSingleObject(m_thread, 15000) != WAIT_OBJECT_0) {
+        const bool exited = ::WaitForSingleObject(m_thread, 15000) == WAIT_OBJECT_0;
+        if (!exited) {
             ::TerminateThread(m_thread, 1);
+            // 给系统一点时间完成线程终止；无论是否等到，线程都不再访问本对象。
             ::WaitForSingleObject(m_thread, 2000);
         }
         ::CloseHandle(m_thread);
         m_thread = nullptr;
     }
-    if (m_stopEvent) {
-        ::CloseHandle(m_stopEvent);
-        m_stopEvent = nullptr;
-    }
+    m_state.reset();
 }
 
 bool WasapiRecorder::Start(int maxSeconds) {
-    if (IsRecording()) return false;
+    if (IsRecording()) {
+        if (m_state) SetError(*m_state, L"正在录音中，请先结束当前录音");
+        return false;
+    }
     if (maxSeconds <= 0) maxSeconds = 15;
     if (maxSeconds > 15) maxSeconds = 15; // 单句录音时长限制：最大 15 秒
 
@@ -73,46 +97,64 @@ bool WasapiRecorder::Start(int maxSeconds) {
     if (m_thread) {
         DWORD wait = ::WaitForSingleObject(m_thread, 1000);
         if (wait != WAIT_OBJECT_0) {
-            SetError(L"上一次录音线程仍在收尾，请稍后重试");
+            if (m_state) SetError(*m_state, L"上一次录音线程仍在收尾，请稍后重试");
             return false;
         }
         ::CloseHandle(m_thread);
         m_thread = nullptr;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_error.clear();
-        m_wav.clear();
-    }
-    m_maxSeconds = maxSeconds;
-
-    if (!m_stopEvent) {
-        // 手动重置事件：Stop() 置位后保持信号，避免线程错过停止请求
-        m_stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!m_stopEvent) {
-            SetError(L"创建录音停止事件失败");
+    if (!m_state) {
+        try {
+            m_state = std::make_shared<SharedState>();
+        } catch (...) {
             return false;
         }
     }
-    ::ResetEvent(m_stopEvent);
 
-    ::InterlockedExchange(&m_recording, 1);
-    m_thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, ThreadProc, this, 0, nullptr));
+    {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        m_state->error.clear();
+        m_state->wav.clear();
+    }
+    m_state->maxSeconds = maxSeconds;
+
+    if (!m_state->stopEvent) {
+        // 手动重置事件：Stop() 置位后保持信号，避免线程错过停止请求
+        m_state->stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_state->stopEvent) {
+            SetError(*m_state, L"创建录音停止事件失败");
+            return false;
+        }
+    }
+    ::ResetEvent(m_state->stopEvent);
+
+    WasapiRecorder::ThreadContext* ctx = nullptr;
+    try {
+        ctx = new WasapiRecorder::ThreadContext{ m_state };
+    } catch (...) {
+        SetError(*m_state, L"创建录音线程上下文失败（内存不足）");
+        return false;
+    }
+
+    ::InterlockedExchange(&m_state->recording, 1);
+    m_thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, ThreadProc, ctx, 0, nullptr));
     if (!m_thread) {
-        ::InterlockedExchange(&m_recording, 0);
-        SetError(L"创建录音线程失败");
+        delete ctx;
+        ::InterlockedExchange(&m_state->recording, 0);
+        SetError(*m_state, L"创建录音线程失败");
         return false;
     }
     return true;
 }
 
 void WasapiRecorder::Stop() {
-    if (m_stopEvent) ::SetEvent(m_stopEvent);
+    if (m_state && m_state->stopEvent) ::SetEvent(m_state->stopEvent);
 }
 
 bool WasapiRecorder::IsRecording() const {
-    return ::InterlockedCompareExchange(const_cast<LONG*>(&m_recording), 0, 0) != 0;
+    if (!m_state) return false;
+    return ::InterlockedCompareExchange(&m_state->recording, 0, 0) != 0;
 }
 
 bool WasapiRecorder::WaitUntilFinished(DWORD timeoutMs) {
@@ -127,35 +169,39 @@ bool WasapiRecorder::WaitUntilFinished(DWORD timeoutMs) {
 }
 
 std::vector<uint8_t> WasapiRecorder::WavData() const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_wav;
+    if (!m_state) return {};
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->wav;
 }
 
 std::wstring WasapiRecorder::LastError() const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_error;
+    if (!m_state) return L"";
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->error;
 }
 
-void WasapiRecorder::SetError(const std::wstring& error) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_error = error;
+void WasapiRecorder::SetError(SharedState& state, const std::wstring& error) {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.error = error;
 }
 
 unsigned __stdcall WasapiRecorder::ThreadProc(LPVOID param) {
-    auto* self = static_cast<WasapiRecorder*>(param);
+    auto* ctx = static_cast<ThreadContext*>(param);
+    std::shared_ptr<SharedState> state = std::move(ctx->state);
+    delete ctx;
     try {
-        self->Run();
+        Run(state);
     } catch (...) {
         // 捕获线程内分配异常等，避免 std::terminate 结束整个进程；COM 指针由 Run 内 RAII 释放。
         try {
-            self->SetError(L"录音过程发生内部异常（内存不足或设备异常），本次录音作废。");
+            SetError(*state, L"录音过程发生内部异常（内存不足或设备异常），本次录音作废。");
         } catch (...) {}
-        ::InterlockedExchange(&self->m_recording, 0);
+        ::InterlockedExchange(&state->recording, 0);
     }
     return 0;
 }
 
-void WasapiRecorder::Run() {
+void WasapiRecorder::Run(const std::shared_ptr<SharedState>& state) {
     const HRESULT hrCom = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInited = SUCCEEDED(hrCom);
     CoUninitGuard comGuard{comInited};
@@ -163,8 +209,8 @@ void WasapiRecorder::Run() {
         wchar_t buf[128] = {};
         _snwprintf_s(buf, _TRUNCATE,
                      L"初始化录音组件失败（错误码 0x%08lX）。", static_cast<unsigned long>(hrCom));
-        SetError(buf);
-        ::InterlockedExchange(&m_recording, 0);
+        SetError(*state, buf);
+        ::InterlockedExchange(&state->recording, 0);
         return;
     }
 
@@ -180,11 +226,13 @@ void WasapiRecorder::Run() {
     RawHandleGuard eventGuard{hEvent};
     std::vector<uint8_t> pcm;
     bool useEvent = true;
+    bool captureStarted = false;
+    bool captureOk = true;
 
     do {
         if (FAILED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                       __uuidof(IMMDeviceEnumerator), (void**)&pEnumerator))) {
-            SetError(L"无法创建音频设备枚举器（MMDeviceEnumerator）");
+            SetError(*state, L"无法创建音频设备枚举器（MMDeviceEnumerator）");
             break;
         }
 
@@ -194,14 +242,14 @@ void WasapiRecorder::Run() {
             hrEndpoint = pEnumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &pDevice);
         }
         if (FAILED(hrEndpoint)) {
-            SetError(L"未找到可用的录音设备（麦克风）。\n"
+            SetError(*state, L"未找到可用的录音设备（麦克风）。\n"
                      L"请检查麦克风是否已连接，并在 Windows“隐私和安全性 → 麦克风”中允许应用访问麦克风。");
             break;
         }
 
         if (FAILED(pDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                      (void**)&pAudioClient))) {
-            SetError(L"无法激活音频客户端");
+            SetError(*state, L"无法激活音频客户端");
             break;
         }
 
@@ -241,7 +289,7 @@ void WasapiRecorder::Run() {
                              L"麦克风初始化失败（错误码 0x%08lX）。\n"
                              L"请确认麦克风未被其他程序独占、已在系统隐私设置中允许访问，或更换录音设备。",
                              static_cast<unsigned long>(hr));
-                SetError(buf);
+                SetError(*state, buf);
                 break;
             }
         }
@@ -253,7 +301,7 @@ void WasapiRecorder::Run() {
                 pAudioClient = nullptr;
                 if (FAILED(pDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                              (void**)&pAudioClient))) {
-                    SetError(L"无法激活音频客户端");
+                    SetError(*state, L"无法激活音频客户端");
                     break;
                 }
                 hr = pAudioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
@@ -266,30 +314,30 @@ void WasapiRecorder::Run() {
                     wchar_t buf[256] = {};
                     _snwprintf_s(buf, _TRUNCATE,
                                  L"麦克风初始化失败（错误码 0x%08lX）。", static_cast<unsigned long>(hr));
-                    SetError(buf);
+                    SetError(*state, buf);
                     break;
                 }
                 useEvent = false;
             }
         }
         if (FAILED(pAudioClient->GetService(__uuidof(IAudioCaptureClient), (void**)&pCapture))) {
-            SetError(L"获取音频采集客户端失败");
+            SetError(*state, L"获取音频采集客户端失败");
             break;
         }
         const ULONGLONG deadline = ::GetTickCount64() +
-            static_cast<ULONGLONG>(m_maxSeconds) * 1000ull;
-        const size_t maxPcmBytes = static_cast<size_t>(kByteRate) * static_cast<size_t>(m_maxSeconds);
+            static_cast<ULONGLONG>(state->maxSeconds) * 1000ull;
+        const size_t maxPcmBytes = static_cast<size_t>(kByteRate) * static_cast<size_t>(state->maxSeconds);
         // 先把缓冲预留在 Start 之前，避免音频流已启动后因分配异常退出导致状态不一致。
         pcm.reserve(maxPcmBytes);
         if (FAILED(pAudioClient->Start())) {
-            SetError(L"启动录音失败，请确认麦克风未被其他程序独占占用");
+            SetError(*state, L"启动录音失败，请确认麦克风未被其他程序独占占用");
             break;
         }
+        captureStarted = true;
 
-        bool captureOk = true;
         // 采集循环：任何一次迭代都会检查停止事件，保证 Stop() 能立即生效
         while (true) {
-            if (::WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) break;
+            if (::WaitForSingleObject(state->stopEvent, 0) == WAIT_OBJECT_0) break;
             if (::GetTickCount64() >= deadline) break;
             if (pcm.size() >= maxPcmBytes) break;
 
@@ -302,7 +350,7 @@ void WasapiRecorder::Run() {
 
             // 排空当前就绪的音频包；内层同样检查停止事件、deadline 与最大 PCM 上限，避免死循环或无限扩容。
             for (;;) {
-                if (::WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) break;
+                if (::WaitForSingleObject(state->stopEvent, 0) == WAIT_OBJECT_0) break;
                 if (::GetTickCount64() >= deadline) break;
                 if (pcm.size() >= maxPcmBytes) break;
 
@@ -345,19 +393,22 @@ void WasapiRecorder::Run() {
             if (!captureOk) break;
         }
 
-        pAudioClient->Stop();
+        if (captureStarted) pAudioClient->Stop();
         if (!captureOk) {
             // 设备中途断开/被收回时，即使已经采到一部分数据也明确报错，避免把半截录音送去评测。
-            SetError(L"录音过程中音频设备异常（可能已断开或被其他程序占用），本次录音作废。");
+            SetError(*state, L"录音过程中音频设备异常（可能已断开或被其他程序占用），本次录音作废。");
         }
     } while (false);
 
     // COM 指针、事件句柄与 COM 初始化由 RAII 在函数返回/异常展开时释放。
-    BuildWav(pcm);
-    ::InterlockedExchange(&m_recording, 0);
+    // 只有真正成功采集到 PCM 时才生成 WAV；失败时不写入空/半截音频，避免 WavData() 返回误导数据。
+    if (captureStarted && captureOk && !pcm.empty()) {
+        BuildWav(pcm, *state);
+    }
+    ::InterlockedExchange(&state->recording, 0);
 }
 
-void WasapiRecorder::BuildWav(const std::vector<uint8_t>& pcm) {
+void WasapiRecorder::BuildWav(const std::vector<uint8_t>& pcm, SharedState& state) {
     uint32_t dataSize = static_cast<uint32_t>(pcm.size());
     std::vector<uint8_t> wav(44 + dataSize);
 
@@ -390,7 +441,7 @@ void WasapiRecorder::BuildWav(const std::vector<uint8_t>& pcm) {
     }
 
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_wav = std::move(wav);
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.wav = std::move(wav);
     }
 }

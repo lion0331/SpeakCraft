@@ -35,6 +35,7 @@ std::string ReadAllText(const std::wstring& path) {
 
     // UTF-16 LE BOM: FF FE
     if (static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
+        if (((bytes.size() - 2) % 2) != 0) return ""; // BOM 后出现奇数孤立字节，文件已损坏
         std::wstring wide;
         size_t n = (bytes.size() - 2) / 2;
         wide.resize(n);
@@ -44,6 +45,7 @@ std::string ReadAllText(const std::wstring& path) {
 
     // UTF-16 BE BOM: FE FF
     if (static_cast<unsigned char>(bytes[0]) == 0xFE && static_cast<unsigned char>(bytes[1]) == 0xFF) {
+        if (((bytes.size() - 2) % 2) != 0) return ""; // BOM 后出现奇数孤立字节，文件已损坏
         std::wstring wide;
         size_t n = (bytes.size() - 2) / 2;
         wide.resize(n);

@@ -2,7 +2,7 @@
 #include <windows.h>
 
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,16 +32,15 @@ public:
     std::wstring LastError() const;
 
 private:
+    struct SharedState;
+    struct ThreadContext;
     static unsigned __stdcall ThreadProc(LPVOID param);
-    void Run();
-    void BuildWav(const std::vector<uint8_t>& pcm);
-    void SetError(const std::wstring& error);
+    static void Run(const std::shared_ptr<SharedState>& state);
+    static void BuildWav(const std::vector<uint8_t>& pcm, SharedState& state);
+    static void SetError(SharedState& state, const std::wstring& error);
 
     HANDLE m_thread = nullptr;
-    HANDLE m_stopEvent = nullptr;   // 手动重置事件：停止信号一旦置位保持有效
-    LONG m_recording = 0;
-    int m_maxSeconds = 15;
-    mutable std::mutex m_mutex;     // 保护 m_wav / m_error
-    std::vector<uint8_t> m_wav;
-    std::wstring m_error;
+    // 线程只持有 SharedState 的引用，不再访问 WasapiRecorder 对象本身；
+    // 即使极端情况下析构走了 TerminateThread 兜底，也不会出现线程访问已析构 this 的释放后使用。
+    std::shared_ptr<SharedState> m_state;
 };

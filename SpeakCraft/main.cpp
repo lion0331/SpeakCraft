@@ -188,6 +188,7 @@ namespace
 	{
 		std::vector<ControlLayout>* layout = nullptr;
 		bool failed = false;
+		HWND root = nullptr;
 	};
 
 	BOOL CALLBACK CaptureLayoutEnumProc(HWND child, LPARAM lParam)
@@ -195,6 +196,9 @@ namespace
 		auto* ctx = reinterpret_cast<LayoutEnumCtx*>(lParam);
 		try
 		{
+			// EnumChildWindows 会递归枚举后代窗口；只记录主对话框的直接子控件，
+			// 避免把组合框等控件的内部子窗口当普通布局项移动/改字体。
+			if (!ctx->root || ::GetParent(child) != ctx->root) return TRUE;
 			RECT rc{};
 			if (!::GetWindowRect(child, &rc)) return TRUE;
 			HWND parent = ::GetParent(child);
@@ -243,7 +247,7 @@ namespace
 		if (g_mainClientInit.right <= 0 || g_mainClientInit.bottom <= 0) return;
 
 		std::vector<ControlLayout> layout;
-		LayoutEnumCtx ctx{ &layout, false };
+		LayoutEnumCtx ctx{ &layout, false, hwnd };
 		::EnumChildWindows(hwnd, CaptureLayoutEnumProc, reinterpret_cast<LPARAM>(&ctx));
 		if (ctx.failed)
 		{
@@ -520,6 +524,7 @@ namespace
 	// 解析 WAV 的 fmt / data 块，不再假设 PCM 一定紧跟在 44 字节头之后。
 	bool ParseWavData(const std::vector<uint8_t>& wav, WavInfo& info)
 	{
+		info = WavInfo{}; // 解析失败或复用时不能残留上一次的 fmt/data 字段
 		if (wav.size() < 12 ||
 			std::memcmp(wav.data(), "RIFF", 4) != 0 ||
 			std::memcmp(wav.data() + 8, "WAVE", 4) != 0)
@@ -589,11 +594,27 @@ namespace
 		}
 		if (info.wf.nBlockAlign == 0)
 		{
-			info.wf.nBlockAlign = static_cast<WORD>(info.wf.nChannels * info.wf.wBitsPerSample / 8);
+			const uint32_t expectedBlockAlign =
+				static_cast<uint32_t>(info.wf.nChannels) * info.wf.wBitsPerSample / 8;
+			if (expectedBlockAlign == 0 || expectedBlockAlign > 0xFFFF) return false;
+			info.wf.nBlockAlign = static_cast<WORD>(expectedBlockAlign);
+		}
+		else
+		{
+			const uint32_t expectedBlockAlign =
+				static_cast<uint32_t>(info.wf.nChannels) * info.wf.wBitsPerSample / 8;
+			if (expectedBlockAlign == 0 || expectedBlockAlign > 0xFFFF ||
+				info.wf.nBlockAlign != expectedBlockAlign)
+			{
+				return false;
+			}
 		}
 		if (info.wf.nAvgBytesPerSec == 0)
 		{
-			info.wf.nAvgBytesPerSec = info.wf.nSamplesPerSec * info.wf.nBlockAlign;
+			const uint64_t expectedByteRate =
+				static_cast<uint64_t>(info.wf.nSamplesPerSec) * info.wf.nBlockAlign;
+			info.wf.nAvgBytesPerSec = expectedByteRate > 0xFFFFFFFFull
+				? 0xFFFFFFFFul : static_cast<DWORD>(expectedByteRate);
 		}
 		return info.dataOffset + info.dataSize <= wav.size();
 	}
@@ -985,7 +1006,7 @@ namespace
 
 			if (stopped)
 				postStopped();
-			else
+			else if (hwnd)
 				::PostMessageW(hwnd, WM_APP_SPEECH_DONE, static_cast<WPARAM>(generation), 0);
 			return 0;
 		}
@@ -1118,6 +1139,14 @@ namespace
 		{
 			SetStatus(hwnd, L"录音中，请先结束录音。");
 			return;
+		}
+		// 播放线程已经退出但 DONE/ERROR 消息尚未处理时，先回收陈旧句柄，
+		// 不要把用户的点击误判成“停止播放”，与朗读示范逻辑保持一致。
+		if (g_playThread && ::WaitForSingleObject(g_playThread, 0) == WAIT_OBJECT_0)
+		{
+			WaitAndReleaseHandle(g_playThread, 0);
+			g_playingRecording = false;
+			SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
 		}
 		if (g_playingRecording || g_playThread)
 		{
@@ -2089,7 +2118,7 @@ namespace
 	{
 		constexpr size_t kMaxHistoryChars = 8000;
 		if (s.size() <= kMaxHistoryChars) return s;
-		size_t cut = kMaxHistoryChars;
+		size_t cut = kMaxHistoryChars - 1; // 末尾追加省略号后总长度不超过 8000
 		if (cut > 0 && s[cut - 1] >= 0xD800 && s[cut - 1] <= 0xDBFF) --cut; // 不拆开 UTF-16 代理对
 		std::wstring out = s.substr(0, cut);
 		out += L"…";
