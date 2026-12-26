@@ -283,6 +283,11 @@ namespace
 
 	// ---- 小工具函数 -----------------------------------------------------------
 
+	void SetStatus(HWND hwnd, const wchar_t* text)
+	{
+		SetDlgItemTextW(hwnd, IDC_STATUS_STATIC, text ? text : L"");
+	}
+
 	void SetStatus(HWND hwnd, const std::wstring& text)
 	{
 		SetDlgItemTextW(hwnd, IDC_STATUS_STATIC, text.c_str());
@@ -290,7 +295,15 @@ namespace
 
 	void UpdateUsage(HWND hwnd)
 	{
-		SetDlgItemTextW(hwnd, IDC_USAGE_STATIC, GetUsageText(g_limits).c_str());
+		try
+		{
+			const std::wstring usage = GetUsageText(g_limits);
+			SetDlgItemTextW(hwnd, IDC_USAGE_STATIC, usage.c_str());
+		}
+		catch (...)
+		{
+			// 用量文本构造失败不影响评测结果展示。
+		}
 	}
 
 	int GetSelectedBook(HWND hwnd)
@@ -1311,7 +1324,19 @@ namespace
 
 	std::wstring BuildPrompt(const std::wstring& refText, const std::string& evalJson)
 	{
-		std::wstring json = nlohmann::utf8_to_wide(evalJson);
+		// 评测原始 JSON 来自外部服务，限制送入提示词的长度，避免异常超大响应放大请求体和费用。
+		constexpr size_t kMaxPromptEvalJsonBytes = 32u * 1024u;
+		std::string evalJsonForPrompt = evalJson;
+		if (evalJsonForPrompt.size() > kMaxPromptEvalJsonBytes)
+		{
+			size_t cut = kMaxPromptEvalJsonBytes;
+			// 截断点不能落在 UTF-8 多字节字符的续字节上，避免转成宽字符时出现替换字符。
+			while (cut > 0 && (static_cast<unsigned char>(evalJsonForPrompt[cut]) & 0xC0u) == 0x80u)
+				--cut;
+			evalJsonForPrompt.resize(cut);
+			evalJsonForPrompt += "\n...(评测 JSON 过长，已截断)";
+		}
+		std::wstring json = nlohmann::utf8_to_wide(evalJsonForPrompt);
 		return L"你是专业英语口语老师，正在辅导学生做句子跟读练习。\n"
 			L"标准练习句子：【" + refText + L"】\n"
 			L"用户口语评测数据JSON：【" + json + L"】\n"
@@ -1366,6 +1391,41 @@ namespace
 		}
 	}
 
+	void PostChatResult(HWND hwnd, bool ok, const std::wstring& error, const std::wstring& feedback)
+	{
+		try
+		{
+			auto* msg = new ChatFlowResult{ ok, error, feedback };
+			if (!::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+			{
+				delete msg;
+				// 发送失败时退回空消息，至少让 UI 解除 busy 状态。
+				::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, 0);
+			}
+		}
+		catch (...)
+		{
+			::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, 0);
+		}
+	}
+
+	void PostEvalFailure(HWND hwnd, const std::wstring& error)
+	{
+		try
+		{
+			auto* msg = new EvalFlowResult{ false, error };
+			if (!::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+			{
+				delete msg;
+				::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, 0);
+			}
+		}
+		catch (...)
+		{
+			::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, 0);
+		}
+	}
+
 	// 预扣额度守卫：正常路径会显式结算并清空；若扣额度后、结算前抛异常，
 	// 析构时自动退还，避免 ProcessThread 的异常兜底漏退本地额度。
 	struct QuotaGuard
@@ -1394,15 +1454,13 @@ namespace
 			// 先校验配置，避免配置错误也消耗当日额度。
 			if (p->llm.apiKey.empty() || p->llm.model.empty())
 			{
-				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
-					(LPARAM) new ChatFlowResult{ false, L"大模型 API Key 或模型名称未配置，请先到“设置”中填写。", L"" });
+				PostChatResult(p->hwnd, false, L"大模型 API Key 或模型名称未配置，请先到“设置”中填写。", L"");
 				return;
 			}
 			if (DetectModelKind(p->llm) != LlmModelKind::Multimodal)
 			{
-				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
-					(LPARAM) new ChatFlowResult{ false,
-						L"当前配置的模型不是多模态模型，无法进行音频对话。请在设置中将模型类型改为“多模态”，或改用 qwen-omni 等音频模型。", L"" });
+				PostChatResult(p->hwnd, false,
+					L"当前配置的模型不是多模态模型，无法进行音频对话。请在设置中将模型类型改为“多模态”，或改用 qwen-omni 等音频模型。", L"");
 				return;
 			}
 			// 先在扣额度前完成录音编码和提示词构造：这两步若因内存不足抛异常，不应消耗额度。
@@ -1416,8 +1474,7 @@ namespace
 				const wchar_t* msg = qs == QuotaStatus::LimitReached
 					? L"今日大模型调用次数已达上限，请明天再试。"
 					: L"无法更新每日调用次数统计（SpeakCraft.ini 可能没有写权限），本次对话未发送。";
-				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
-					(LPARAM) new ChatFlowResult{ false, msg, L"" });
+				PostChatResult(p->hwnd, false, msg, L"");
 				return;
 			}
 			quota.llmHeld = true;
@@ -1431,32 +1488,14 @@ namespace
 				if (r.success)
 				{
 					quota.llmHeld = false; // 本次调用成功，保留已扣额度
-					try
-					{
-						auto* chatMsg = new ChatFlowResult{ true, L"", r.content };
-						if (!::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(chatMsg)))
-							delete chatMsg;
-					}
-					catch (...)
-					{
-						::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, 0);
-					}
+					PostChatResult(p->hwnd, true, L"", r.content);
 				}
 				else
 				{
 					// 只有确定请求尚未被服务端处理/计费时才退还额度；发出后超时等不确定失败不退，避免突破每日上限。
 					quota.llmHeld = false;
 					if (!r.mayHaveBeenBilled) RefundLlm();
-					try
-					{
-						auto* chatMsg = new ChatFlowResult{ false, r.error, L"" };
-						if (!::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(chatMsg)))
-							delete chatMsg;
-					}
-					catch (...)
-					{
-						::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, 0);
-					}
+					PostChatResult(p->hwnd, false, r.error, L"");
 				}
 			}
 			catch (...)
@@ -1464,16 +1503,7 @@ namespace
 				// 请求可能已经发出，异常路径不退还额度，并通过空 lparam 通知界面解除 busy 状态。
 				quota.llmHeld = false;
 				if (!llmMayHaveBeenBilled) RefundLlm();
-				try
-				{
-					auto* chatMsg = new ChatFlowResult{ false, L"对话请求处理时发生内部异常，请稍后重试。", L"" };
-					if (!::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(chatMsg)))
-						delete chatMsg;
-				}
-				catch (...)
-				{
-					::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, 0);
-				}
+				PostChatResult(p->hwnd, false, L"对话请求处理时发生内部异常，请稍后重试。", L"");
 			}
 			return;
 		}
@@ -1481,22 +1511,19 @@ namespace
 		// 主模式：课文跟读（评测 API + 纯文本大模型点评，极低成本）
 		if (p->eval.secretId.empty() || p->eval.secretKey.empty() || p->eval.appId.empty())
 		{
-			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
-				(LPARAM) new EvalFlowResult{ false, L"口语评测的 SecretId / SecretKey / AppId 未配置，请先到“设置”中填写。" });
+			PostEvalFailure(p->hwnd, L"口语评测的 SecretId / SecretKey / AppId 未配置，请先到“设置”中填写。");
 			return;
 		}
 		const bool appIdNumeric = !p->eval.appId.empty() && std::all_of(p->eval.appId.begin(), p->eval.appId.end(),
 			[](wchar_t c) { return c >= L'0' && c <= L'9'; });
 		if (!appIdNumeric)
 		{
-			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
-				(LPARAM) new EvalFlowResult{ false, L"AppId 格式不正确：应为纯数字的腾讯智聆应用 ID，请在“设置”中检查。" });
+			PostEvalFailure(p->hwnd, L"AppId 格式不正确：应为纯数字的腾讯智聆应用 ID，请在“设置”中检查。");
 			return;
 		}
 		if (p->refText.empty())
 		{
-			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
-				(LPARAM) new EvalFlowResult{ false, L"当前没有可评测的句子，请先选择教材和课程。" });
+			PostEvalFailure(p->hwnd, L"当前没有可评测的句子，请先选择教材和课程。");
 			return;
 		}
 		const QuotaStatus qs = TryConsumeEval(p->limits.dailyEvalLimit);
@@ -1505,8 +1532,7 @@ namespace
 			const wchar_t* msg = qs == QuotaStatus::LimitReached
 				? L"今日口语评测次数已达上限，请明天再试或到设置中调高上限。"
 				: L"无法更新每日口语评测次数统计（SpeakCraft.ini 可能没有写权限），本次评测未发送。";
-			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
-				(LPARAM) new EvalFlowResult{ false, msg });
+			PostEvalFailure(p->hwnd, msg);
 			return;
 		}
 
@@ -1517,8 +1543,7 @@ namespace
 		{
 			quota.evalHeld = false;
 			if (!er.mayHaveBeenBilled) RefundEval();
-			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
-				(LPARAM) new EvalFlowResult{ false, er.error });
+			PostEvalFailure(p->hwnd, er.error);
 			return;
 		}
 		quota.evalHeld = false; // 评测成功，保留已扣额度
@@ -1614,7 +1639,10 @@ namespace
 			auto* feedbackMsg = new std::wstring(std::move(feedback));
 			if (!::PostMessageW(p->hwnd, WM_APP_EVAL_FEEDBACK, feedbackGenerated ? 1 : 0,
 				reinterpret_cast<LPARAM>(feedbackMsg)))
+			{
 				delete feedbackMsg;
+				::PostMessageW(p->hwnd, WM_APP_EVAL_FEEDBACK, 0, 0);
+			}
 		}
 		catch (...)
 		{
@@ -1641,13 +1669,19 @@ namespace
 				{
 					auto* msg = new ChatFlowResult{ false, err, L"" };
 					if (!::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+					{
 						delete msg;
+						::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, 0);
+					}
 				}
 				else
 				{
 					auto* msg = new EvalFlowResult{ false, err };
 					if (!::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+					{
 						delete msg;
+						::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, 0);
+					}
 				}
 			}
 			catch (...)
@@ -1665,13 +1699,19 @@ namespace
 				{
 					auto* msg = new ChatFlowResult{ false, err, L"" };
 					if (!::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+					{
 						delete msg;
+						::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, 0);
+					}
 				}
 				else
 				{
 					auto* msg = new EvalFlowResult{ false, err };
 					if (!::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+					{
 						delete msg;
+						::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, 0);
+					}
 				}
 			}
 			catch (...)
@@ -2239,39 +2279,66 @@ namespace
 			auto* r = reinterpret_cast<EvalScoreResult*>(lp);
 			if (r)
 			{
-				HandleEvalScore(hwnd, *r);
+				try
+				{
+					HandleEvalScore(hwnd, *r);
+				}
+				catch (...)
+				{
+					SetStatus(hwnd, L"评分显示时发生内部异常。");
+				}
 				delete r;
 			}
 			return TRUE;
 		}
 		case WM_APP_EVAL_FEEDBACK: {
 			auto* s = reinterpret_cast<std::wstring*>(lp);
-			if (s)
+			try
 			{
-				HandleEvalFeedback(hwnd, *s, wp != 0);
-				delete s;
+				if (s)
+				{
+					HandleEvalFeedback(hwnd, *s, wp != 0);
+					delete s;
+					s = nullptr;
+				}
+				else
+				{
+					// 点评消息本身分配失败（极端内存不足）：评分已显示，这里只补一条说明并复位界面。
+					SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"AI 点评生成失败：内存不足，请稍后重试。");
+					SetStatus(hwnd, L"评测完成（未生成 AI 教学点评）。点击“朗读示范”可听标准发音。");
+					UpdateUsage(hwnd);
+				}
 			}
-			else
+			catch (...)
 			{
-				// 点评消息本身分配失败（极端内存不足）：评分已显示，这里只补一条说明并复位界面。
-				SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"AI 点评生成失败：内存不足，请稍后重试。");
-				SetStatus(hwnd, L"评测完成（未生成 AI 教学点评）。点击“朗读示范”可听标准发音。");
-				UpdateUsage(hwnd);
+				delete s;
+				SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"AI 点评显示失败：内存不足，请稍后重试。");
+				SetStatus(hwnd, L"评测完成，但点评显示失败。");
 			}
 			EndProcessing(hwnd);
 			return TRUE;
 		}
 		case WM_APP_CHAT_RESULT: {
 			auto* r = reinterpret_cast<ChatFlowResult*>(lp);
-			if (r)
+			try
 			{
-				HandleChatResult(hwnd, *r);
-				delete r;
+				if (r)
+				{
+					HandleChatResult(hwnd, *r);
+					delete r;
+					r = nullptr;
+				}
+				else
+				{
+					SetStatus(hwnd, L"自由对话处理失败，请重试。");
+					UpdateUsage(hwnd);
+				}
 			}
-			else
+			catch (...)
 			{
-				SetStatus(hwnd, L"自由对话处理失败，请重试。");
-				UpdateUsage(hwnd);
+				delete r;
+				SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"自由对话结果显示失败：内存不足，请稍后重试。");
+				SetStatus(hwnd, L"自由对话完成，但结果显示失败。");
 			}
 			EndProcessing(hwnd);
 			return TRUE;
@@ -2327,14 +2394,16 @@ namespace
 
 	void SaveSettings(HWND hwnd)
 	{
-		// 与 config_ini.cpp 的 kConfigBufChars 保持一致，避免长 API Key/DPAPI 密文被截断。
-		constexpr DWORD kEditBufChars = 16384;
-		wchar_t buf[kEditBufChars] = {};
-
 		auto readTrim = [&](int id) -> std::wstring {
-			buf[0] = L'\0';
-			GetDlgItemTextW(hwnd, id, buf, kEditBufChars);
-			return TrimWide(buf);
+			HWND ctl = GetDlgItem(hwnd, id);
+			if (!ctl) return L"";
+			const int len = ::GetWindowTextLengthW(ctl);
+			if (len <= 0) return L"";
+			std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+			const int copied = ::GetWindowTextW(ctl, text.data(), len + 1);
+			if (copied <= 0) return L"";
+			text.resize(static_cast<size_t>(copied));
+			return TrimWide(text);
 		};
 
 		g_eval.secretId = readTrim(IDC_EVAL_KEY_EDIT);
@@ -2443,7 +2512,14 @@ namespace
 			int id = LOWORD(wp);
 			if (id == IDC_SAVE_BUTTON)
 			{
-				SaveSettings(hwnd);
+				try
+				{
+					SaveSettings(hwnd);
+				}
+				catch (...)
+				{
+					MessageBoxW(hwnd, L"保存设置时发生内存不足等异常，请稍后重试。", L"SpeakCraft", MB_ICONWARNING);
+				}
 			}
 			else if (id == IDC_CANCEL_BUTTON || id == IDCANCEL)
 			{
@@ -2459,9 +2535,24 @@ namespace
 
 	std::wstring GetCurrentDir()
 	{
-		wchar_t cwd[MAX_PATH] = {};
-		::GetCurrentDirectoryW(MAX_PATH, cwd);
-		return cwd;
+		DWORD size = MAX_PATH;
+		for (;;)
+		{
+			std::wstring cwd(size, L'\0');
+			const DWORD n = ::GetCurrentDirectoryW(size, cwd.data());
+			if (n == 0) return L"";
+			if (n < size)
+			{
+				cwd.resize(n);
+				return cwd;
+			}
+			if (size >= 32768)
+			{
+				cwd.resize(size - 1);
+				return cwd;
+			}
+			size = (std::min)(size * 2, static_cast<DWORD>(32768));
+		}
 	}
 
 	std::wstring JoinPath(const std::wstring& dir, const wchar_t* sub)

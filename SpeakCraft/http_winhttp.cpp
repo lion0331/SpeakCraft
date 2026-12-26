@@ -104,6 +104,12 @@ bool IsPreSendFailure(DWORD err) {
     err == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED;
 }
 
+bool IsRetryableFailure(DWORD err) {
+ // 只重试明显的临时网络失败；证书/客户端证书错误重试不会自行恢复，只会无谓等待。
+ return err == ERROR_WINHTTP_CANNOT_CONNECT ||
+    err == ERROR_WINHTTP_NAME_NOT_RESOLVED;
+}
+
 // 异常/提前返回时统一关闭 WinHTTP 句柄；声明顺序保证 request -> connect -> session 逆序析构。
 struct WinHttpHandleGuard {
  HINTERNET* handle = nullptr;
@@ -148,7 +154,7 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hSession) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpOpen 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
  // 在 session 上也设置超时，WinHttpConnect 的 DNS/连接阶段才会遵守传入的超时。
@@ -159,7 +165,7 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hConnect) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpConnect 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
@@ -175,7 +181,7 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hRequest) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpOpenRequest 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
@@ -218,7 +224,7 @@ HttpResponse HttpPost(const std::wstring& url,
  DWORD err = ::GetLastError();
  result.error = L"WinHttpSendRequest 失败, 错误码 " + std::to_wstring(err);
  // 连接阶段失败可重试；明确属于预发送的失败才可视为未计费，其余发送阶段错误（超时/连接中断等）请求可能已到达服务端，按可能计费处理。
- if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err)) { ::Sleep(600 * attempt); continue; }
  result.requestMayHaveBeenBilled = !IsPreSendFailure(err);
  return result;
  }

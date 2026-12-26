@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <iomanip>
 #include <map>
 #include <random>
@@ -242,9 +243,11 @@ namespace
   return buf;
  }
 
- std::wstring WsHostFromEndpoint(const std::wstring& endpoint, INTERNET_PORT* outPort = nullptr)
+ std::wstring WsHostFromEndpoint(const std::wstring& endpoint, INTERNET_PORT* outPort = nullptr,
+                                 bool* validOut = nullptr)
  {
   if (outPort) *outPort = INTERNET_DEFAULT_HTTPS_PORT;
+  if (validOut) *validOut = true;
   std::wstring ep = endpoint;
   if (ep.empty()) ep = L"soe.cloud.tencent.com";
  
@@ -253,36 +256,48 @@ namespace
   while (b < e && (ep[b] == L' ' || ep[b] == L'\t' || ep[b] == L'\r' || ep[b] == L'\n')) ++b;
   while (e > b && (ep[e - 1] == L' ' || ep[e - 1] == L'\t' || ep[e - 1] == L'\r' || ep[e - 1] == L'\n')) --e;
   ep = ep.substr(b, e - b);
+  if (ep.empty()) ep = L"soe.cloud.tencent.com";
+
+  auto fail = [&]() -> std::wstring {
+   if (outPort) *outPort = INTERNET_DEFAULT_HTTPS_PORT;
+   if (validOut) *validOut = false;
+   return L"soe.cloud.tencent.com";
+  };
 
   size_t scheme = ep.find(L"://");
   if (scheme != std::wstring::npos) ep = ep.substr(scheme + 3);
 
   size_t slash = ep.find_first_of(L"/?#");
   if (slash != std::wstring::npos) ep = ep.substr(0, slash);
+  if (ep.empty()) return fail();
+
+  // endpoint 中的 userinfo（user:pass@host）容易造成校验与真实连接主机不一致，直接拒绝。
+  if (ep.rfind(L'@') != std::wstring::npos) return fail();
 
   std::wstring hostPort = ep;
   INTERNET_PORT parsedPort = INTERNET_DEFAULT_HTTPS_PORT;
-  auto parsePort = [&parsedPort](const std::wstring& s) {
-   if (s.empty()) return;
+  auto parsePort = [&parsedPort](const std::wstring& s) -> bool {
+   if (s.empty()) return false;
+   for (wchar_t c : s)
+   {
+    if (c < L'0' || c > L'9') return false;
+   }
    wchar_t* end = nullptr;
    errno = 0;
    const unsigned long v = std::wcstoul(s.c_str(), &end, 10);
-   if (errno == 0 && end && *end == L'\0' && v > 0 && v <= 65535)
-    parsedPort = static_cast<INTERNET_PORT>(v);
+   if (errno != 0 || !end || *end != L'\0' || v == 0 || v > 65535) return false;
+   parsedPort = static_cast<INTERNET_PORT>(v);
+   return true;
   };
   std::wstring host;
   if (!hostPort.empty() && hostPort.front() == L'[')
   {
    const size_t close = hostPort.find(L']');
-   if (close != std::wstring::npos)
+   if (close == std::wstring::npos || close <= 1) return fail();
+   host = hostPort.substr(1, close - 1);
+   if (close + 1 < hostPort.size())
    {
-    host = hostPort.substr(1, close - 1);
-    if (close + 1 < hostPort.size() && hostPort[close + 1] == L':')
-     parsePort(hostPort.substr(close + 2));
-   }
-   else
-   {
-    host = hostPort;
+    if (hostPort[close + 1] != L':' || !parsePort(hostPort.substr(close + 2))) return fail();
    }
   }
   else
@@ -290,13 +305,22 @@ namespace
    const size_t colon = hostPort.rfind(L':');
    if (colon != std::wstring::npos)
    {
+    // 未加方括号的 IPv6 字面量（多个冒号）不接受，避免把最后一段误当端口。
+    if (hostPort.find(L':') != colon) return fail();
     host = hostPort.substr(0, colon);
-    parsePort(hostPort.substr(colon + 1));
+    if (!parsePort(hostPort.substr(colon + 1))) return fail();
    }
    else
    {
     host = hostPort;
    }
+  }
+  if (host.empty()) return fail();
+  for (wchar_t ch : host)
+  {
+   if (std::iswspace(static_cast<wint_t>(ch)) || ch == L'@' || ch == L'[' || ch == L']' ||
+       ch == L'/' || ch == L'?' || ch == L'#')
+    return fail();
   }
   if (outPort) *outPort = parsedPort;
 
@@ -305,8 +329,6 @@ namespace
   {
    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
   }
-
-  if (host.empty()) return L"soe.cloud.tencent.com";
 
   // 历史版本曾使用 REST API 域名；新版智聆口语评测只支持 WebSocket 域名。
   if (host == L"soe.tencentcloudapi.com" || host == L"soe.api.qcloud.com")
@@ -760,6 +782,7 @@ namespace
    state.okSeen = true;
 
    bool parsedResultThisFrame = false;
+   bool frameResultError = false;
    if (j.contains("result") && !j["result"].is_null())
    {
     if (j["result"].is_object())
@@ -769,6 +792,7 @@ namespace
      state.lastResultRaw = text;
      state.hasResult = true;
      state.resultParseError = false;
+     state.error.clear();
      parsedResultThisFrame = true;
     }
     else if (j["result"].is_string())
@@ -811,6 +835,7 @@ namespace
        // 但若当前就是 final=1 的最终帧，不能把此前中间帧的旧结果当成最终成功结果返回。
        state.resultParseError = true;
        state.error = L"评测结果解析失败（result 不是合法评测 JSON）";
+       frameResultError = true;
        if (finalFlag == 1)
        {
         state.hasResult = false;
@@ -824,6 +849,7 @@ namespace
        state.lastResultRaw = normalized;
        state.hasResult = true;
        state.resultParseError = false;
+       state.error.clear();
        parsedResultThisFrame = true;
       }
      }
@@ -832,6 +858,7 @@ namespace
     {
      state.resultParseError = true;
      state.error = L"评测结果格式异常（result 不是对象或字符串）";
+     frameResultError = true;
      if (finalFlag == 1)
      {
       state.hasResult = false;
@@ -852,7 +879,7 @@ namespace
      state.lastResult = nlohmann::json();
      state.lastResultRaw.clear();
      state.resultParseError = true;
-     if (state.error.empty()) state.error = L"评测最终帧未返回有效评测结果";
+     if (!frameResultError) state.error = L"评测最终帧未返回有效评测结果";
     }
    }
   }
@@ -860,7 +887,7 @@ namespace
   {
    // 记录损坏帧，后续若始终没有合法 result，用户能看到更具体的解析错误；若后面还有合法帧会覆盖该标记。
    state.resultParseError = true;
-   if (state.error.empty()) state.error = L"评测结果解析失败（服务端返回了无法解析的 JSON 帧）";
+   state.error = L"评测结果解析失败（服务端返回了无法解析的 JSON 帧）";
   }
  }
 
@@ -1115,6 +1142,10 @@ namespace
     res.error = L"音频数据过大，无法发送";
     goto cleanup;
    }
+   // 一旦尝试发送音频，即使 WinHTTP 返回失败也不能证明服务端未收到/未计费；
+   // 按保守策略记为可能已计费（与 HTTP 发送阶段失败的处理一致），避免误退本地额度。
+   res.mayHaveBeenBilled = true;
+   mayHaveBeenBilledOut = true;
    DWORD err = ::WinHttpWebSocketSend(hWebSocket,
                                       WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
                                       const_cast<uint8_t*>(audio.data()),
@@ -1124,9 +1155,6 @@ namespace
     res.error = L"发送音频数据失败，错误码 " + std::to_wstring(err);
     goto cleanup;
    }
-   // 音频已成功发出：此后无论超时、断开还是结果异常，服务端都可能已处理并计费，不能退还本地额度。
-   res.mayHaveBeenBilled = true;
-   mayHaveBeenBilledOut = true;
 
    static const char kEndMessage[] = "{\"type\": \"end\"}";
    err = ::WinHttpWebSocketSend(hWebSocket,
@@ -1318,7 +1346,13 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  if (!refTextU8.empty()) params["ref_text"] = refTextU8;
 
  INTERNET_PORT evalPort = INTERNET_DEFAULT_HTTPS_PORT;
- std::wstring hostW = WsHostFromEndpoint(cfg.endpoint, &evalPort);
+ bool endpointValid = true;
+ std::wstring hostW = WsHostFromEndpoint(cfg.endpoint, &evalPort, &endpointValid);
+ if (!endpointValid)
+ {
+  res.error = L"评测接口地址格式错误，应填写主机名或主机名:端口（端口 1~65535），且不能包含账号信息。";
+  return res;
+ }
  std::string host = WideToUtf8(hostW);
  const std::string path = "/soe/api";
 

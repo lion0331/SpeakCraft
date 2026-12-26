@@ -111,6 +111,12 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
     WIN32_FIND_DATAW fd = {};
     HANDLE hFind = ::FindFirstFileW(pattern.c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) return false;
+    struct FindHandleGuard {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        ~FindHandleGuard() {
+            if (handle != INVALID_HANDLE_VALUE) ::FindClose(handle);
+        }
+    } findGuard{ hFind };
 
     std::vector<std::wstring> files;
     do {
@@ -121,21 +127,23 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
             files.push_back(path);
         }
     } while (::FindNextFileW(hFind, &fd));
-    ::FindClose(hFind);
 
     // 按文件名排序，保证多个文件出现重复 book/lesson 时保留哪一份是确定的。
     std::sort(files.begin(), files.end());
     for (const auto& file : files) {
-        std::string text = ReadAllText(file);
-        if (text.empty()) continue;
-        // 先解析到临时数组，整份文件成功后一次性合并，避免异常时把半份教材留在内存里。
-        std::vector<Lesson> parsed;
+        const size_t oldSize = m_lessons.size();
         try {
+            std::string text = ReadAllText(file);
+            if (text.empty()) continue;
+            // 先解析到临时数组，整份文件成功后一次性合并，避免异常时把半份教材留在内存里。
+            std::vector<Lesson> parsed;
             if (!ParseLessonFile(text, parsed)) continue;
+            for (auto& lesson : parsed) m_lessons.push_back(std::move(lesson));
         } catch (...) {
-            continue; // 忽略损坏的教材文件，继续加载其他文件
+            // 读取/分配异常不能穿透到 UI 初始化；回滚本文件已追加的部分后继续加载其他文件。
+            try { m_lessons.resize(oldSize); } catch (...) {}
+            continue;
         }
-        for (auto& lesson : parsed) m_lessons.push_back(std::move(lesson));
     }
 
     // 用稳定排序保留前面文件名排序决定的文件先后顺序，保证重复 book/lesson 时保留的那一份是确定的。

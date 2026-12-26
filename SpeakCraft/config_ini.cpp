@@ -4,6 +4,9 @@
 #include <wincrypt.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <cwchar>
 #include <utility>
 
@@ -27,7 +30,8 @@ std::wstring Trim(const std::wstring& s) {
 
 // ---- 本地密钥保护：使用 Windows DPAPI 按当前用户加密，INI 中只保存 dpapi: 前缀的十六进制密文 ----
 // 兼容旧版明文配置：读取时无前缀按明文处理；下次保存设置会自动迁移为密文。
-constexpr DWORD kConfigBufChars = 16384;
+constexpr DWORD kConfigInitialChars = 256;
+constexpr DWORD kMaxConfigChars = 1024u * 1024u;
 
 bool g_decryptFailedSecretId = false;
 bool g_decryptFailedSecretKey = false;
@@ -139,14 +143,50 @@ std::wstring UnprotectSecret(const std::wstring& stored, bool& decryptFailed) {
 }
 
 std::wstring GetIniString(const wchar_t* section, const wchar_t* key, const std::wstring& def) {
- wchar_t buf[kConfigBufChars] = {};
- DWORD n = ::GetPrivateProfileStringW(section, key, def.c_str(), buf, kConfigBufChars, GetIniPath().c_str());
- if (n == 0) return def;
- return Trim(std::wstring(buf, n));
+ // 动态扩容，避免长 DPAPI 密文或路径被固定 16K 缓冲区静默截断。
+ DWORD size = kConfigInitialChars;
+ for (;;) {
+  std::wstring buf(size, L'\0');
+  const DWORD n = ::GetPrivateProfileStringW(section, key, def.c_str(), buf.data(), size, GetIniPath().c_str());
+  if (n == 0) return def;
+  // GetPrivateProfileStringW 在缓冲区不够时可能返回 size-1；等于 size-1 时不能当作完整值，
+  // 必须扩容重试，否则长 DPAPI 密文/路径会被静默截断。
+  if (n < size - 1) {
+   buf.resize(n);
+   return Trim(buf);
+  }
+  if (size >= kMaxConfigChars) {
+   buf.resize(size - 1);
+   return Trim(buf);
+  }
+  size = (std::min)(size * 2, kMaxConfigChars);
+ }
 }
 
 int GetIniInt(const wchar_t* section, const wchar_t* key, int def) {
- return static_cast<int>(::GetPrivateProfileIntW(section, key, def, GetIniPath().c_str()));
+ // 不能直接把 GetPrivateProfileIntW 的 UINT 强转成 int：超大计数会变负，
+ // 随后配额统计会把它当成 0 而绕过当日上限。这里按十进制解析并做饱和/范围检查。
+ wchar_t buf[128] = {};
+ const DWORD n = ::GetPrivateProfileStringW(section, key, L"", buf, 128, GetIniPath().c_str());
+ if (n == 0) return def;
+ if (n >= 127) {
+  std::wstring tooLong(buf, 127);
+  tooLong = Trim(tooLong);
+  return (!tooLong.empty() && tooLong.front() == L'-') ? INT_MIN : INT_MAX;
+ }
+ std::wstring text = Trim(std::wstring(buf, n));
+ if (text.empty()) return def;
+ errno = 0;
+ wchar_t* end = nullptr;
+ const long long v = std::wcstoll(text.c_str(), &end, 10);
+ if (!end || end == text.c_str() || *end != L'\0') return def;
+ if (errno == ERANGE) {
+  // 超出 long long 的极端值同样按饱和处理，绝不能回退成 0 绕过配额。
+  return (!text.empty() && text.front() == L'-') ? INT_MIN : INT_MAX;
+ }
+ if (v > INT_MAX) return INT_MAX;
+ if (v < INT_MIN) return INT_MIN;
+ return static_cast<int>(v);
 }
 
 bool SetIniString(const wchar_t* section, const wchar_t* key, const std::wstring& value) {
@@ -315,7 +355,7 @@ QuotaStatus TryConsumeEval(int dailyLimit) {
  if (!lock.Locked() || !ResetUsageIfNeeded()) return QuotaStatus::WriteFailed;
  int limit = SafeLimit(dailyLimit, 200);
  int used = GetIniInt(L"usage", L"eval_count", 0);
- if (used < 0) used = 0;
+ if (used < 0) return QuotaStatus::WriteFailed;
  if (used >= limit) return QuotaStatus::LimitReached;
  if (used >= 0x7FFFFFFF) return QuotaStatus::WriteFailed;
  if (!SetIniInt(L"usage", L"eval_count", used + 1)) return QuotaStatus::WriteFailed;
@@ -327,7 +367,7 @@ QuotaStatus TryConsumeLlm(int dailyLimit) {
  if (!lock.Locked() || !ResetUsageIfNeeded()) return QuotaStatus::WriteFailed;
  int limit = SafeLimit(dailyLimit, 50);
  int used = GetIniInt(L"usage", L"llm_count", 0);
- if (used < 0) used = 0;
+ if (used < 0) return QuotaStatus::WriteFailed;
  if (used >= limit) return QuotaStatus::LimitReached;
  if (used >= 0x7FFFFFFF) return QuotaStatus::WriteFailed;
  if (!SetIniInt(L"usage", L"llm_count", used + 1)) return QuotaStatus::WriteFailed;
