@@ -15,6 +15,34 @@ constexpr uint16_t kChannels = 1;
 constexpr uint16_t kBlockAlign = kChannels * kBitsPerSample / 8;   // 2
 constexpr uint32_t kByteRate = kSampleRate * kBlockAlign;          // 32000
 constexpr REFERENCE_TIME kBufferDuration = 10000000;               // 1 秒缓冲
+
+template <typename T>
+struct ComReleaseGuard {
+    T*& ptr;
+    ~ComReleaseGuard() {
+        if (ptr) {
+            ptr->Release();
+            ptr = nullptr;
+        }
+    }
+};
+
+struct RawHandleGuard {
+    HANDLE& handle;
+    ~RawHandleGuard() {
+        if (handle) {
+            ::CloseHandle(handle);
+            handle = nullptr;
+        }
+    }
+};
+
+struct CoUninitGuard {
+    bool active = false;
+    ~CoUninitGuard() {
+        if (active) ::CoUninitialize();
+    }
+};
 } // namespace
 
 WasapiRecorder::~WasapiRecorder() {
@@ -114,19 +142,41 @@ void WasapiRecorder::SetError(const std::wstring& error) {
 
 DWORD WINAPI WasapiRecorder::ThreadProc(LPVOID param) {
     auto* self = static_cast<WasapiRecorder*>(param);
-    self->Run();
+    try {
+        self->Run();
+    } catch (...) {
+        // 捕获线程内分配异常等，避免 std::terminate 结束整个进程；COM 指针由 Run 内 RAII 释放。
+        try {
+            self->SetError(L"录音过程发生内部异常（内存不足或设备异常），本次录音作废。");
+        } catch (...) {}
+        ::InterlockedExchange(&self->m_recording, 0);
+    }
     return 0;
 }
 
 void WasapiRecorder::Run() {
     const HRESULT hrCom = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInited = SUCCEEDED(hrCom);
+    CoUninitGuard comGuard{comInited};
+    if (FAILED(hrCom)) {
+        wchar_t buf[128] = {};
+        _snwprintf_s(buf, _TRUNCATE,
+                     L"初始化录音组件失败（错误码 0x%08lX）。", static_cast<unsigned long>(hrCom));
+        SetError(buf);
+        ::InterlockedExchange(&m_recording, 0);
+        return;
+    }
 
     IMMDeviceEnumerator* pEnumerator = nullptr;
     IMMDevice* pDevice = nullptr;
     IAudioClient* pAudioClient = nullptr;
     IAudioCaptureClient* pCapture = nullptr;
+    ComReleaseGuard<IMMDeviceEnumerator> enumeratorGuard{pEnumerator};
+    ComReleaseGuard<IMMDevice> deviceGuard{pDevice};
+    ComReleaseGuard<IAudioClient> audioClientGuard{pAudioClient};
+    ComReleaseGuard<IAudioCaptureClient> captureGuard{pCapture};
     HANDLE hEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr); // 自动重置：音频数据到达事件
+    RawHandleGuard eventGuard{hEvent};
     std::vector<uint8_t> pcm;
     bool useEvent = true;
 
@@ -232,13 +282,15 @@ void WasapiRecorder::Run() {
 
         const ULONGLONG deadline = ::GetTickCount64() +
             static_cast<ULONGLONG>(m_maxSeconds) * 1000ull;
-        pcm.reserve(static_cast<size_t>(kByteRate) * m_maxSeconds + 1024);
+        const size_t maxPcmBytes = static_cast<size_t>(kByteRate) * static_cast<size_t>(m_maxSeconds);
+        pcm.reserve(maxPcmBytes);
 
         bool captureOk = true;
         // 采集循环：任何一次迭代都会检查停止事件，保证 Stop() 能立即生效
         while (true) {
             if (::WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) break;
             if (::GetTickCount64() >= deadline) break;
+            if (pcm.size() >= maxPcmBytes) break;
 
             if (useEvent) {
                 // 等待音频数据到达，最多 100ms（超时后回到循环顶检查停止信号）
@@ -247,9 +299,11 @@ void WasapiRecorder::Run() {
                 ::Sleep(50);
             }
 
-            // 排空当前就绪的音频包
+            // 排空当前就绪的音频包；内层同样检查停止事件、deadline 与最大 PCM 上限，避免死循环或无限扩容。
             for (;;) {
                 if (::WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) break;
+                if (::GetTickCount64() >= deadline) break;
+                if (pcm.size() >= maxPcmBytes) break;
 
                 UINT32 packetFrames = 0;
                 HRESULT hrNext = pCapture->GetNextPacketSize(&packetFrames);
@@ -274,12 +328,16 @@ void WasapiRecorder::Run() {
                     break;
                 }
 
-                const size_t sampleBytes = static_cast<size_t>(frames) * kBlockAlign;
-                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || data == nullptr) {
-                    // 静音包 pData 内容可能是无效数据，必须主动写零。
-                    pcm.insert(pcm.end(), sampleBytes, 0);
-                } else {
-                    pcm.insert(pcm.end(), data, data + sampleBytes);
+                size_t sampleBytes = static_cast<size_t>(frames) * kBlockAlign;
+                const size_t room = maxPcmBytes - pcm.size();
+                if (sampleBytes > room) sampleBytes = room;
+                if (sampleBytes > 0) {
+                    if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || data == nullptr) {
+                        // 静音包 pData 内容可能是无效数据，必须主动写零。
+                        pcm.insert(pcm.end(), sampleBytes, 0);
+                    } else {
+                        pcm.insert(pcm.end(), data, data + sampleBytes);
+                    }
                 }
                 pCapture->ReleaseBuffer(frames);
             }
@@ -293,16 +351,7 @@ void WasapiRecorder::Run() {
         }
     } while (false);
 
-    if (hEvent) ::CloseHandle(hEvent);
-    if (pCapture) pCapture->Release();
-    if (pAudioClient) pAudioClient->Release();
-    if (pDevice) pDevice->Release();
-    if (pEnumerator) pEnumerator->Release();
-
-    if (comInited) {
-        ::CoUninitialize();
-    }
-
+    // COM 指针、事件句柄与 COM 初始化由 RAII 在函数返回/异常展开时释放。
     BuildWav(pcm);
     ::InterlockedExchange(&m_recording, 0);
 }

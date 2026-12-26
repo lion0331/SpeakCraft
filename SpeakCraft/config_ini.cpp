@@ -191,6 +191,11 @@ std::wstring GetIniPath() {
 }
 
 void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
+ // 与 SaveConfig/TryConsume* 共用同一把跨进程锁，避免多实例并发时读到半写入的新旧混合配置
+ // （例如新 SecretId 搭配旧 SecretKey），也保证额度日期清零读取一致。
+ ScopedQuotaLock lock;
+ const bool locked = lock.Locked();
+
  eval.provider = GetIniString(L"eval", L"provider", L"tencent_soen");
  g_decryptFailedSecretId = false;
  g_decryptFailedSecretKey = false;
@@ -230,10 +235,7 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
  if (limits.dailyEvalLimit <= 0) limits.dailyEvalLimit = 200;
  if (limits.dailyLlmLimit <= 0) limits.dailyLlmLimit = 50;
 
- {
- ScopedQuotaLock lock;
- g_usageResetFailed = !lock.Locked() || !ResetUsageIfNeeded();
- }
+ g_usageResetFailed = !locked || !ResetUsageIfNeeded();
 }
 
 bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limits) {

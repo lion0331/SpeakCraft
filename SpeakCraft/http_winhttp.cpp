@@ -99,8 +99,20 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
 bool IsPreSendFailure(DWORD err) {
  // 仅这些错误可以确定性认为请求尚未到达服务端，重试不会造成重复调用/重复计费。
  return err == ERROR_WINHTTP_CANNOT_CONNECT ||
- err == ERROR_WINHTTP_NAME_NOT_RESOLVED;
+    err == ERROR_WINHTTP_NAME_NOT_RESOLVED;
 }
+
+// 异常/提前返回时统一关闭 WinHTTP 句柄；声明顺序保证 request -> connect -> session 逆序析构。
+struct WinHttpHandleGuard {
+ HINTERNET* handle = nullptr;
+
+ ~WinHttpHandleGuard() {
+  if (handle && *handle) {
+   ::WinHttpCloseHandle(*handle);
+   *handle = nullptr;
+  }
+ }
+};
 
 } // namespace
 
@@ -119,6 +131,7 @@ HttpResponse HttpPost(const std::wstring& url,
  // 避免大模型请求已被服务端处理并计费、客户端又重复提交。
  for (int attempt = 1; attempt <= 3; ++attempt) {
  result = HttpResponse{};
+ try {
  result.url = url;
 
  // 严格按调用方配置的超时执行（设置页可分别配置评测/大模型超时），异常小值兜底为 30 秒。
@@ -129,6 +142,7 @@ HttpResponse HttpPost(const std::wstring& url,
  WINHTTP_NO_PROXY_NAME,
  WINHTTP_NO_PROXY_BYPASS,
  0);
+ WinHttpHandleGuard sessionGuard{&hSession};
  if (!hSession) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpOpen 失败, 错误码 " + std::to_wstring(err);
@@ -139,10 +153,10 @@ HttpResponse HttpPost(const std::wstring& url,
  ::WinHttpSetTimeouts(hSession, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
 
  HINTERNET hConnect = ::WinHttpConnect(hSession, parts.host.c_str(), parts.port, 0);
+ WinHttpHandleGuard connectGuard{&hConnect};
  if (!hConnect) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpConnect 失败, 错误码 " + std::to_wstring(err);
- ::WinHttpCloseHandle(hSession);
  if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
@@ -155,11 +169,10 @@ HttpResponse HttpPost(const std::wstring& url,
  WINHTTP_NO_REFERER,
  WINHTTP_DEFAULT_ACCEPT_TYPES,
  flags);
+ WinHttpHandleGuard requestGuard{&hRequest};
  if (!hRequest) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpOpenRequest 失败, 错误码 " + std::to_wstring(err);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
  if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
@@ -168,11 +181,9 @@ HttpResponse HttpPost(const std::wstring& url,
  ::WinHttpSetTimeouts(hRequest, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
 
  // 启用 WinHTTP 自动解压（Win8.1+），防止代理/服务端返回 gzip/deflate 响应时把压缩数据交给 JSON 解析。
- bool decompressionEnabled = false;
  {
-  DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
-  decompressionEnabled = ::WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION,
-   &decompression, sizeof(decompression)) != FALSE;
+ DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+ ::WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
  }
 
  // 逐个添加调用方提供的请求头；Host 由 WinHTTP 根据连接主机生成，调用方若显式传入则覆盖。
@@ -185,9 +196,6 @@ HttpResponse HttpPost(const std::wstring& url,
  addFlags)) {
  result.error = L"WinHttpAddRequestHeaders 失败: " + Utf8ToWide(h.first) +
   L", 错误码 " + std::to_wstring(::GetLastError());
- ::WinHttpCloseHandle(hRequest);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
  return result;
  }
  }
@@ -202,23 +210,18 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!sent) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpSendRequest 失败, 错误码 " + std::to_wstring(err);
- ::WinHttpCloseHandle(hRequest);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
  // 连接阶段失败可重试；明确属于预发送的失败才可视为未计费，其余发送阶段错误（超时/连接中断等）请求可能已到达服务端，按可能计费处理。
  if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
  result.requestMayHaveBeenBilled = !IsPreSendFailure(err);
  return result;
  }
  // 请求已经发出：之后失败服务端可能已经处理并计费，不再重试也不退还本地额度。
+ // 必须在任何可能抛异常的后续操作之前设置，保证异常路径也保留计费标记。
  result.requestMayHaveBeenBilled = true;
 
  BOOL received = ::WinHttpReceiveResponse(hRequest, nullptr);
  if (!received) {
  result.error = L"WinHttpReceiveResponse 失败, 错误码 " + std::to_wstring(::GetLastError());
- ::WinHttpCloseHandle(hRequest);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
  return result;
  }
 
@@ -231,9 +234,6 @@ HttpResponse HttpPost(const std::wstring& url,
  &statusSize,
  WINHTTP_NO_HEADER_INDEX)) {
  result.error = L"WinHttpQueryHeaders 失败, 错误码 " + std::to_wstring(::GetLastError());
- ::WinHttpCloseHandle(hRequest);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
  return result;
  }
  result.status = status;
@@ -249,23 +249,21 @@ HttpResponse HttpPost(const std::wstring& url,
  &contentLength,
  &contentLengthSize,
  WINHTTP_NO_HEADER_INDEX) != FALSE;
- // 自动解压时 Content-Length 可能仍是压缩前的线上长度，与解压后的 body.size() 不可直接比较。
+ // 只有明确看到压缩编码头时才跳过解压后的长度比较；未压缩响应保持完整校验。
+ // （WinHTTP 自动解压后若移除了 Content-Encoding，后续会通过读取错误/上层 JSON 解析兜底。）
  bool encodedResponse = false;
  {
-  wchar_t encoding[64] = {};
-  DWORD encodingSize = sizeof(encoding);
-  if (::WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_ENCODING,
-   WINHTTP_HEADER_NAME_BY_INDEX, encoding, &encodingSize, WINHTTP_NO_HEADER_INDEX) != FALSE)
-  {
-   const std::wstring enc = LowerWide(std::wstring(encoding));
-   encodedResponse = !enc.empty() && enc != L"identity";
-  }
+ wchar_t encoding[64] = {};
+ DWORD encodingSize = sizeof(encoding);
+ if (::WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_ENCODING,
+  WINHTTP_HEADER_NAME_BY_INDEX, encoding, &encodingSize, WINHTTP_NO_HEADER_INDEX) != FALSE)
+ {
+  const std::wstring enc = LowerWide(std::wstring(encoding));
+  encodedResponse = !enc.empty() && enc != L"identity";
+ }
  }
  if (hasContentLength && contentLength > kMaxResponseBytes) {
  result.error = L"响应体过大: " + std::to_wstring(contentLength) + L" 字节";
- ::WinHttpCloseHandle(hRequest);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
  return result;
  }
 
@@ -308,32 +306,25 @@ HttpResponse HttpPost(const std::wstring& url,
  }
  } while (available > 0);
 
- if (!readOk) {
- ::WinHttpCloseHandle(hRequest);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
- return result;
- }
+ if (!readOk) return result;
 
  // 若响应带有 Content-Length 且不是压缩编码，校验是否已读取完整。
- // 注意：WinHTTP 自动解压后可能移除 Content-Encoding 头，此时无法再从头部区分是否压缩过；
- // 对已启用自动解压且已有非空响应体的情况不再仅凭 Content-Length 拒绝，避免误杀合法 gzip 响应。
- // 真正截断的 JSON 会在上层解析时报错；未压缩响应仍保留完整性保护。
- if (hasContentLength && !encodedResponse && result.body.size() < static_cast<size_t>(contentLength) &&
-     !(decompressionEnabled && !result.body.empty())) {
-  result.error = L"响应体不完整: 已接收 " + std::to_wstring(result.body.size()) +
-   L" 字节, 应为 " + std::to_wstring(contentLength) + L" 字节";
-  ::WinHttpCloseHandle(hRequest);
-  ::WinHttpCloseHandle(hConnect);
-  ::WinHttpCloseHandle(hSession);
-  return result;
+ if (hasContentLength && !encodedResponse && result.body.size() < static_cast<size_t>(contentLength)) {
+ result.error = L"响应体不完整: 已接收 " + std::to_wstring(result.body.size()) +
+  L" 字节, 应为 " + std::to_wstring(contentLength) + L" 字节";
+ return result;
  }
 
  result.ok = true;
- ::WinHttpCloseHandle(hRequest);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
  return result;
+ } catch (...) {
+ // 发送前异常通常 requestMayHaveBeenBilled=false；发送成功后已在上面设为 true，不要清零。
+ result.ok = false;
+ if (result.error.empty()) {
+  try { result.error = L"网络请求处理异常（内存不足或内部错误）"; } catch (...) {}
+ }
+ return result;
+ }
  }
 
  result.error = L"网络请求失败";

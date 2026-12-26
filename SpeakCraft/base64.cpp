@@ -9,16 +9,15 @@ static const char kTable[] =
     "abcdefghijklmnopqrstuvwxyz"
     "0123456789+/";
 
-std::string encode(const std::string& input) {
+std::string encode(const uint8_t* data, size_t n) {
     std::string out;
-    out.reserve(((input.size() + 2) / 3) * 4);
+    out.reserve(((n + 2) / 3) * 4);
 
     size_t i = 0;
-    const size_t n = input.size();
     while (i + 2 < n) {
-        uint32_t v = (static_cast<unsigned char>(input[i]) << 16) |
-                     (static_cast<unsigned char>(input[i + 1]) << 8) |
-                     static_cast<unsigned char>(input[i + 2]);
+        uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                     (static_cast<uint32_t>(data[i + 1]) << 8) |
+                     static_cast<uint32_t>(data[i + 2]);
         out += kTable[(v >> 18) & 0x3F];
         out += kTable[(v >> 12) & 0x3F];
         out += kTable[(v >> 6) & 0x3F];
@@ -27,13 +26,13 @@ std::string encode(const std::string& input) {
     }
 
     if (i + 1 == n) {
-        uint32_t v = static_cast<unsigned char>(input[i]) << 16;
+        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
         out += kTable[(v >> 18) & 0x3F];
         out += kTable[(v >> 12) & 0x3F];
         out += "==";
     } else if (i + 2 == n) {
-        uint32_t v = (static_cast<unsigned char>(input[i]) << 16) |
-                     (static_cast<unsigned char>(input[i + 1]) << 8);
+        uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                     (static_cast<uint32_t>(data[i + 1]) << 8);
         out += kTable[(v >> 18) & 0x3F];
         out += kTable[(v >> 12) & 0x3F];
         out += kTable[(v >> 6) & 0x3F];
@@ -41,6 +40,10 @@ std::string encode(const std::string& input) {
     }
 
     return out;
+}
+
+std::string encode(const std::string& input) {
+    return encode(reinterpret_cast<const uint8_t*>(input.data()), input.size());
 }
 
 } // namespace base64

@@ -428,6 +428,8 @@ namespace
   std::string lastResultRaw;
  };
 
+ constexpr size_t kMaxSoeBufferBytes = 4u * 1024u * 1024u; // 单次评测未消费文本上限 4MB
+
  // 旧版智聆 WebSocket 的 result 字符串是 "{SuggestedScore:-0.36 Words:[{Word:窗 Tag:0}]}"
  // 这种非标准“类 JSON”文本（键无引号、无逗号）。这里把它规范化为标准 JSON，
  // 以便复用项目内的严格 JSON 解析器；规范化失败则返回 false。
@@ -438,6 +440,7 @@ namespace
 
   bool Normalize(std::string& out)
   {
+   out.clear();
    SkipWs();
    if (!ParseValue(out, 0)) return false;
    SkipWs();
@@ -488,16 +491,8 @@ namespace
     ++i_;
    }
    if (i_ == start) return false;
-   std::string token = s_.substr(start, i_ - start);
-   if (token == "true" || token == "false" || token == "null")
-   {
-    out += token;
-    return true;
-   }
-   // 严格判断数字，非法数字按字符串处理。
-   char* end = nullptr;
-   const double dv = std::strtod(token.c_str(), &end);
-   if (end == token.c_str() + token.size() && std::isfinite(dv))
+   const std::string token = s_.substr(start, i_ - start);
+   if (token == "true" || token == "false" || token == "null" || IsStrictJsonNumber(token))
    {
     out += token;
     return true;
@@ -506,6 +501,59 @@ namespace
    out += nlohmann::json::escape(token);
    out += '"';
    return true;
+  }
+
+  // 只把严格合法的 JSON 数字原样写出；strtod 会接受 +1、.5、01、0x10 等非标准写法。
+  static bool IsStrictJsonNumber(const std::string& t)
+  {
+   size_t p = 0;
+   auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+   if (p < t.size() && t[p] == '-') ++p;
+   if (p >= t.size()) return false;
+   if (t[p] == '0')
+   {
+    ++p;
+   }
+   else if (t[p] >= '1' && t[p] <= '9')
+   {
+    while (p < t.size() && isDigit(t[p])) ++p;
+   }
+   else
+   {
+    return false;
+   }
+   if (p < t.size() && t[p] == '.')
+   {
+    ++p;
+    if (p >= t.size() || !isDigit(t[p])) return false;
+    while (p < t.size() && isDigit(t[p])) ++p;
+   }
+   if (p < t.size() && (t[p] == 'e' || t[p] == 'E'))
+   {
+    ++p;
+    if (p < t.size() && (t[p] == '+' || t[p] == '-')) ++p;
+    if (p >= t.size() || !isDigit(t[p])) return false;
+    while (p < t.size() && isDigit(t[p])) ++p;
+   }
+   return p == t.size();
+  }
+
+  // 旧版非标准格式里只有已知字段名才可能是“下一条 key”；
+  // 仅凭首字母大写会把 `{Text: Foo:Bar Tag:0}` / `{Path: C:\tmp Tag:0}` 里的值误拆。
+  static bool IsKnownLooseKey(const std::string& token)
+  {
+   static const char* const kKnownKeys[] = {
+    "SuggestedScore", "PronAccuracy", "PronFluency", "PronCompletion",
+    "Words", "Word", "Tag", "MatchTag", "Mbtm", "ReferenceWord",
+    "PhoneInfo", "Phone", "Stress", "Tone", "Valid", "RefTone", "HypTone",
+    "SentenceId", "Sentence", "Result", "Code", "Message", "Error", "Final",
+    "Wav", "Voice", "Speed", "Volume", "SessionId", "TaskId", "State"
+   };
+   for (const char* key : kKnownKeys)
+   {
+    if (token == key) return true;
+   }
+   return false;
   }
 
   bool ParseObject(std::string& out, int depth)
@@ -585,11 +633,10 @@ namespace
       }
       else
       {
-       // 旧版非标准 result 的字段名都是 PascalCase（Word/Tag/PronAccuracy 等）。
-       // 只有像字段名（首字母大写或下划线开头）的 token 才可能是下一条 key；
-       // `{Text: foo:bar Tag:0}` 里小写的 foo:bar 是带冒号的值，不能把 Text 误判为空。
-       const unsigned char first = static_cast<unsigned char>(s_[p]);
-       const bool keyLike = std::isupper(first) || first == '_';
+       // 旧版非标准 result 的字段名通常是 PascalCase（Word/Tag/PronAccuracy 等），
+       // 但仅凭首字母无法安全区分 `Text: Foo:Bar` 这样的带冒号值；只对已知 SOE 字段名
+       // 或下划线开头的内部字段按“空值 + 下一条 key”处理。
+       const bool keyLike = s_[p] == '_' || IsKnownLooseKey(s_.substr(p, q - p));
        if (keyLike)
        {
         while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
@@ -642,6 +689,8 @@ namespace
   {
    auto j = nlohmann::json::parse(text);
    if (!j.is_object()) return;
+
+   const int finalFlag = ReadIntField(j, "final", 0);
 
    // 官方消息通常带 code，但兼容帧可能省略 code 或把数字写成字符串；
    // 只有明确存在且非 0 的 code 才表示错误。
@@ -715,8 +764,15 @@ namespace
       if (!parsed || !parsedResult.is_object())
       {
        // 不立即判死：可能只是某个中间帧异常，后续还有合法最终结果。
+       // 但若当前就是 final=1 的最终帧，不能把此前中间帧的旧结果当成最终成功结果返回。
        state.resultParseError = true;
        state.error = L"评测结果解析失败（result 不是合法评测 JSON）";
+       if (finalFlag == 1)
+       {
+        state.hasResult = false;
+        state.lastResult = nlohmann::json();
+        state.lastResultRaw.clear();
+       }
       }
       else
       {
@@ -731,10 +787,16 @@ namespace
     {
      state.resultParseError = true;
      state.error = L"评测结果格式异常（result 不是对象或字符串）";
+     if (finalFlag == 1)
+     {
+      state.hasResult = false;
+      state.lastResult = nlohmann::json();
+      state.lastResultRaw.clear();
+     }
     }
    }
 
-   if (ReadIntField(j, "final", 0) == 1) state.finalSeen = true;
+   if (finalFlag == 1) state.finalSeen = true;
   }
   catch (...)
   {
@@ -942,6 +1004,11 @@ namespace
         bufferType == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE)
     {
      handshakeText.append(reinterpret_cast<const char*>(buf), bytesRead);
+     if (handshakeText.size() > kMaxSoeBufferBytes)
+     {
+      res.error = L"评测握手响应数据过大，已中止";
+      goto cleanup;
+     }
      std::string message;
      while (ExtractJsonObject(handshakeText, message))
      {
@@ -1045,6 +1112,11 @@ namespace
         bufferType == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE)
     {
      textBuf.append(reinterpret_cast<const char*>(buf), bytesRead);
+     if (textBuf.size() > kMaxSoeBufferBytes)
+     {
+      res.error = L"评测响应数据过大（未形成完整 JSON），已中止";
+      goto cleanup;
+     }
      std::string message;
      while (ExtractJsonObject(textBuf, message))
      {

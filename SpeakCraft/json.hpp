@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -129,13 +130,29 @@ public:
             if (const auto* p = std::get_if<bool>(&m_value)) return *p ? "true" : "false";
             throw std::runtime_error("json: value is not a string");
         } else if constexpr (std::is_same_v<T, int>) {
-            if (const auto* p = std::get_if<int64_t>(&m_value)) return static_cast<int>(*p);
-            if (const auto* p = std::get_if<double>(&m_value)) return static_cast<int>(*p);
+            if (const auto* p = std::get_if<int64_t>(&m_value)) {
+                if (*p < (std::numeric_limits<int>::min)() || *p > (std::numeric_limits<int>::max)())
+                    throw std::runtime_error("json: integer out of int range");
+                return static_cast<int>(*p);
+            }
+            if (const auto* p = std::get_if<double>(&m_value)) {
+                if (!std::isfinite(*p) ||
+                    *p < static_cast<double>((std::numeric_limits<int>::min)()) ||
+                    *p > static_cast<double>((std::numeric_limits<int>::max)()))
+                    throw std::runtime_error("json: number out of int range");
+                return static_cast<int>(*p);
+            }
             if (const auto* p = std::get_if<bool>(&m_value)) return *p ? 1 : 0;
             throw std::runtime_error("json: value is not an integer");
         } else if constexpr (std::is_same_v<T, int64_t>) {
             if (const auto* p = std::get_if<int64_t>(&m_value)) return *p;
-            if (const auto* p = std::get_if<double>(&m_value)) return static_cast<int64_t>(*p);
+            if (const auto* p = std::get_if<double>(&m_value)) {
+                if (!std::isfinite(*p) ||
+                    *p < static_cast<double>((std::numeric_limits<int64_t>::min)()) ||
+                    *p >= 9223372036854775808.0) // 2^63 超出 int64_t 上界
+                    throw std::runtime_error("json: number out of int64 range");
+                return static_cast<int64_t>(*p);
+            }
             throw std::runtime_error("json: value is not an integer");
         } else if constexpr (std::is_same_v<T, double>) {
             if (const auto* p = std::get_if<double>(&m_value)) return *p;

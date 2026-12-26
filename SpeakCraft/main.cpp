@@ -45,6 +45,7 @@ namespace
 	constexpr UINT WM_APP_RECORD_PLAY_DONE = WM_APP + 7;
 	constexpr UINT WM_APP_RECORD_PLAY_ERROR = WM_APP + 8;
 	constexpr UINT WM_APP_SPEECH_ERROR = WM_APP + 9;
+	constexpr UINT WM_APP_SPEECH_STOPPED = WM_APP + 10;
 	constexpr UINT_PTR kRecordPollTimer = 1;
 	// 录音线程异常看门狗：超过 25 秒仍在录制，或手动停止后超过 10 秒仍未退出，就在状态栏提示。
 	ULONGLONG g_recordStartTick = 0;
@@ -418,11 +419,21 @@ namespace
 		}
 		::ResetEvent(g_speechStopEvent);
 
-		auto* p = new SpeechPlayParams();
-		p->hwnd = hwnd;
-		p->text = text;
-		p->stopEvent = g_speechStopEvent;
-		p->generation = ++g_speechGeneration;
+		SpeechPlayParams* p = nullptr;
+		try
+		{
+			p = new SpeechPlayParams();
+			p->hwnd = hwnd;
+			p->text = text;
+			p->stopEvent = g_speechStopEvent;
+			p->generation = ++g_speechGeneration;
+		}
+		catch (...)
+		{
+			delete p;
+			if (hwnd) SetStatus(hwnd, L"准备朗读时内存不足，请重试。");
+			return;
+		}
 		g_speechThread = ::CreateThread(nullptr, 0, SpeechPlayThread, p, 0, nullptr);
 		if (!g_speechThread)
 		{
@@ -582,13 +593,26 @@ namespace
 		}
 		// 不再先删文件再由 SAPI 重建：保留 GetTempFileNameW 创建的唯一文件，让 SPFM_CREATE_ALWAYS
 		// 直接截断覆盖，避免“删除后到 SAPI 重建前”被其他进程抢占路径的 TOCTOU 窗口。
+		// 临时文件在函数任何返回/异常路径上都自动删除。
+		struct TempFileGuard
+		{
+			const wchar_t* path = nullptr;
+			~TempFileGuard() { if (path) ::DeleteFileW(path); }
+		} tempFileGuard{tmpFile};
+		struct LocalFileGuard
+		{
+			HANDLE handle = INVALID_HANDLE_VALUE;
+			~LocalFileGuard()
+			{
+				if (handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle);
+			}
+		};
 		ISpVoice* pVoice = nullptr;
 		ISpStream* pStream = nullptr;
 		HRESULT hr = ::CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL,
 			__uuidof(ISpVoice), reinterpret_cast<void**>(&pVoice));
 		if (FAILED(hr) || !pVoice)
 		{
-			::DeleteFileW(tmpFile);
 			error = L"语音引擎初始化失败，可能是系统未安装可用的语音包。";
 			return false;
 		}
@@ -626,7 +650,6 @@ namespace
 
 		if (FAILED(hr))
 		{
-			::DeleteFileW(tmpFile);
 			wchar_t buf[128] = {};
 			_snwprintf_s(buf, _TRUNCATE, L"语音合成失败（0x%08lX），可能是系统未安装英文语音包。",
 				static_cast<unsigned long>(hr));
@@ -638,24 +661,29 @@ namespace
 			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (hFile == INVALID_HANDLE_VALUE)
 		{
-			::DeleteFileW(tmpFile);
 			error = L"无法读取语音合成结果。";
 			return false;
 		}
+		LocalFileGuard fileGuard{hFile};
 		LARGE_INTEGER fileSize = {};
 		if (!::GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 44 ||
 			fileSize.QuadPart > 64LL * 1024 * 1024)
 		{
-			::CloseHandle(hFile);
-			::DeleteFileW(tmpFile);
 			error = L"语音合成结果为空或过大。";
 			return false;
 		}
-		wav.resize(static_cast<size_t>(fileSize.QuadPart));
+		try
+		{
+			wav.resize(static_cast<size_t>(fileSize.QuadPart));
+		}
+		catch (...)
+		{
+			wav.clear();
+			error = L"内存不足，无法读取语音合成结果。";
+			return false;
+		}
 		DWORD read = 0;
 		BOOL okRead = ::ReadFile(hFile, wav.data(), static_cast<DWORD>(wav.size()), &read, nullptr);
-		::CloseHandle(hFile);
-		::DeleteFileW(tmpFile);
 		if (!okRead || read != wav.size())
 		{
 			wav.clear();
@@ -780,102 +808,140 @@ namespace
 		const unsigned generation = p->generation;
 		delete p;
 
-		auto postError = [hwnd, generation](const std::wstring& msg) {
-			auto* m = new SpeechErrorMsg();
-			m->generation = generation;
-			m->text = msg;
-			PostMessageW(hwnd, WM_APP_SPEECH_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(m));
-			};
-
 		auto stopRequested = [stopEvent]() {
 			return stopEvent && ::WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0;
 			};
 
-		// 朗读线程自己初始化 COM，才能在后台调用 SAPI 合成而不占用 UI 线程。
-		CoInitGuard comGuard;
-		if (stopRequested()) return 0;
+		auto postStopped = [hwnd, generation]() {
+			if (hwnd)
+				::PostMessageW(hwnd, WM_APP_SPEECH_STOPPED, static_cast<WPARAM>(generation), 0);
+			};
 
-		// 用 SAPI 合成到内存 WAV，再对 PCM 做峰值归一化放大。
-		// 直接走 SAPI 默认输出时音量上限固定为 100，部分系统语音/驱动下偏小；
-		// 自己放 PCM 可以把峰值提升到约 -1dBFS，明显更响且不破音。
-		std::vector<uint8_t> wav;
-		std::wstring synthErr;
-		if (!SynthesizeSpeechToWav(text, wav, synthErr))
+		auto postError = [hwnd, generation](const std::wstring& msg) {
+			if (!hwnd) return;
+			try
+			{
+				auto* m = new SpeechErrorMsg();
+				m->generation = generation;
+				m->text = msg;
+				if (!::PostMessageW(hwnd, WM_APP_SPEECH_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(m)))
+					delete m;
+			}
+			catch (...)
+			{
+				// 后台线程内存不足时不再抛异常终止进程；界面可由用户再次点击朗读/停止恢复。
+			}
+			};
+
+		try
 		{
-			if (!stopRequested()) postError(L"朗读失败：" + synthErr);
-			return 0;
-		}
-		if (stopRequested()) return 0;
+			// 朗读线程自己初始化 COM，才能在后台调用 SAPI 合成而不占用 UI 线程。
+			CoInitGuard comGuard;
+			if (stopRequested()) { postStopped(); return 0; }
 
-		WavInfo wi;
-		if (wav.size() <= 44 || !ParseWavData(wav, wi))
-		{
-			postError(L"朗读失败：语音合成返回的音频格式无效。");
-			return 0;
-		}
-		AmplifySpeechWav(wav, wi);
+			// 用 SAPI 合成到内存 WAV，再对 PCM 做峰值归一化放大。
+			// 直接走 SAPI 默认输出时音量上限固定为 100，部分系统语音/驱动下偏小；
+			// 自己放 PCM 可以把峰值提升到约 -1dBFS，明显更响且不破音。
+			std::vector<uint8_t> wav;
+			std::wstring synthErr;
+			if (!SynthesizeSpeechToWav(text, wav, synthErr))
+			{
+				if (!stopRequested()) postError(L"朗读失败：" + synthErr);
+				else postStopped();
+				return 0;
+			}
+			if (stopRequested()) { postStopped(); return 0; }
 
-		HWAVEOUT hWaveOut = nullptr;
-		MMRESULT mmr = ::waveOutOpen(&hWaveOut, WAVE_MAPPER, &wi.wf, 0, 0, CALLBACK_NULL);
-		if (mmr != MMSYSERR_NOERROR)
-		{
-			wchar_t buf[96] = {};
-			_snwprintf_s(buf, _TRUNCATE, L"朗读失败：打开音频输出设备失败（错误码 %u）。", mmr);
-			postError(buf);
-			return 0;
-		}
+			WavInfo wi;
+			if (wav.size() <= 44 || !ParseWavData(wav, wi))
+			{
+				if (!stopRequested()) postError(L"朗读失败：语音合成返回的音频格式无效。");
+				else postStopped();
+				return 0;
+			}
+			AmplifySpeechWav(wav, wi);
+			if (stopRequested()) { postStopped(); return 0; }
 
-		WAVEHDR hdr = {};
-		hdr.lpData = reinterpret_cast<LPSTR>(wav.data() + wi.dataOffset);
-		hdr.dwBufferLength = wi.dataSize;
+			HWAVEOUT hWaveOut = nullptr;
+			MMRESULT mmr = ::waveOutOpen(&hWaveOut, WAVE_MAPPER, &wi.wf, 0, 0, CALLBACK_NULL);
+			if (mmr != MMSYSERR_NOERROR)
+			{
+				wchar_t buf[96] = {};
+				_snwprintf_s(buf, _TRUNCATE, L"朗读失败：打开音频输出设备失败（错误码 %u）。", mmr);
+				if (!stopRequested()) postError(buf);
+				else postStopped();
+				return 0;
+			}
 
-		mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
-		if (mmr != MMSYSERR_NOERROR)
-		{
-			::waveOutClose(hWaveOut);
-			wchar_t buf[96] = {};
-			_snwprintf_s(buf, _TRUNCATE, L"朗读失败：准备播放缓冲区失败（错误码 %u）。", mmr);
-			postError(buf);
-			return 0;
-		}
+			WAVEHDR hdr = {};
+			hdr.lpData = reinterpret_cast<LPSTR>(wav.data() + wi.dataOffset);
+			hdr.dwBufferLength = wi.dataSize;
 
-		mmr = ::waveOutWrite(hWaveOut, &hdr, sizeof(hdr));
-		if (mmr != MMSYSERR_NOERROR)
-		{
+			mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
+			if (mmr != MMSYSERR_NOERROR)
+			{
+				::waveOutClose(hWaveOut);
+				wchar_t buf[96] = {};
+				_snwprintf_s(buf, _TRUNCATE, L"朗读失败：准备播放缓冲区失败（错误码 %u）。", mmr);
+				if (!stopRequested()) postError(buf);
+				else postStopped();
+				return 0;
+			}
+
+			mmr = ::waveOutWrite(hWaveOut, &hdr, sizeof(hdr));
+			if (mmr != MMSYSERR_NOERROR)
+			{
+				::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
+				::waveOutClose(hWaveOut);
+				wchar_t buf[96] = {};
+				_snwprintf_s(buf, _TRUNCATE, L"朗读失败：播放音频失败（错误码 %u）。", mmr);
+				if (!stopRequested()) postError(buf);
+				else postStopped();
+				return 0;
+			}
+
+			bool stopped = false;
+			for (;;)
+			{
+				if (stopEvent)
+				{
+					if (::WaitForSingleObject(stopEvent, 20) == WAIT_OBJECT_0)
+					{
+						stopped = true;
+						::waveOutReset(hWaveOut);
+						break;
+					}
+				}
+				else
+				{
+					::Sleep(20);
+				}
+				const DWORD flags = std::atomic_ref<DWORD>(hdr.dwFlags).load(std::memory_order_relaxed);
+				if (flags & WHDR_DONE) break;
+			}
+
 			::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
 			::waveOutClose(hWaveOut);
-			wchar_t buf[96] = {};
-			_snwprintf_s(buf, _TRUNCATE, L"朗读失败：播放音频失败（错误码 %u）。", mmr);
-			postError(buf);
+
+			if (stopped)
+				postStopped();
+			else
+				::PostMessageW(hwnd, WM_APP_SPEECH_DONE, static_cast<WPARAM>(generation), 0);
 			return 0;
 		}
-
-		bool stopped = false;
-		for (;;)
+		catch (const std::exception& e)
 		{
-			if (stopEvent)
+			try
 			{
-				if (::WaitForSingleObject(stopEvent, 20) == WAIT_OBJECT_0)
-				{
-					stopped = true;
-					::waveOutReset(hWaveOut);
-					break;
-				}
+				if (stopRequested()) postStopped();
+				else postError(L"朗读失败：" + nlohmann::utf8_to_wide(e.what()));
 			}
-			else
-			{
-				::Sleep(20);
-			}
-			const DWORD flags = std::atomic_ref<DWORD>(hdr.dwFlags).load(std::memory_order_relaxed);
-			if (flags & WHDR_DONE) break;
+			catch (...) {}
 		}
-
-		::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
-		::waveOutClose(hWaveOut);
-
-		if (!stopped)
+		catch (...)
 		{
-			PostMessageW(hwnd, WM_APP_SPEECH_DONE, static_cast<WPARAM>(generation), 0);
+			if (stopRequested()) postStopped();
+			else postError(L"朗读失败：发生内部异常（内存不足或语音组件异常）。");
 		}
 		return 0;
 	}
@@ -1262,7 +1328,17 @@ namespace
 
 	void PostStatus(HWND hwnd, const std::wstring& text)
 	{
-		PostMessageW(hwnd, WM_APP_STATUS, 0, (LPARAM) new std::wstring(text));
+		if (!hwnd) return;
+		try
+		{
+			auto* p = new std::wstring(text);
+			if (!::PostMessageW(hwnd, WM_APP_STATUS, 0, reinterpret_cast<LPARAM>(p)))
+				delete p;
+		}
+		catch (...)
+		{
+			// 状态栏更新失败不应中断评测/点评主流程。
+		}
 	}
 
 	// 预扣额度守卫：正常路径会显式结算并清空；若扣额度后、结算前抛异常，
@@ -1305,8 +1381,7 @@ namespace
 				return;
 			}
 			// 先在扣额度前完成录音编码和提示词构造：这两步若因内存不足抛异常，不应消耗额度。
-			std::string b64 = base64::encode(std::string(
-				reinterpret_cast<const char*>(p->wav.data()), p->wav.size()));
+			std::string b64 = base64::encode(p->wav.data(), p->wav.size());
 			std::wstring prompt = L"你是英语口语陪练老师。请针对用户刚才说的英语内容进行："
 				L"纠音、语法纠错、更地道表达建议，并用简短自然的方式继续对话。"
 				L"请先用中文给出简洁点评，再给出英文回复。";
@@ -1399,49 +1474,82 @@ namespace
 
 		std::wstring feedback;
 		bool feedbackGenerated = false; // 明确标记是否真正生成了 AI 点评，界面状态文案不再靠字符串前缀猜测
-		if (!p->llm.feedbackEnabled)
+		bool llmMayHaveBeenBilled = false;
+		try
 		{
-			// 用户已关闭 AI 教学点评：不调用大模型，也不消耗额度。
-			feedback = L"（已关闭 AI 教学点评，可在“设置”中重新开启。）";
-		}
-		else if (p->llm.apiKey.empty() || p->llm.model.empty())
-		{
-			feedback = L"（大模型 API Key 或模型名称未配置，无法生成点评，请查看评分。）";
-		}
-		else
-		{
-			const QuotaStatus lqs = TryConsumeLlm(p->limits.dailyLlmLimit);
-			if (lqs == QuotaStatus::LimitReached)
+			if (!p->llm.feedbackEnabled)
 			{
-				feedback = L"（今日大模型调用次数已达上限，无法生成本次点评，请查看评分。）";
+				// 用户已关闭 AI 教学点评：不调用大模型，也不消耗额度。
+				feedback = L"（已关闭 AI 教学点评，可在“设置”中重新开启。）";
 			}
-			else if (lqs == QuotaStatus::WriteFailed)
+			else if (p->llm.apiKey.empty() || p->llm.model.empty())
 			{
-				feedback = L"（无法更新每日大模型调用次数统计，可能 SpeakCraft.ini 没有写权限，本次点评未生成。）";
+				feedback = L"（大模型 API Key 或模型名称未配置，无法生成点评，请查看评分。）";
 			}
 			else
 			{
-				quota.llmHeld = true;
-				PostStatus(p->hwnd, L"评测完成，正在生成 AI 教学点评…");
-				LlmResult lr = AskText(p->llm, BuildPrompt(p->refText, er.rawJson));
-				if (!lr.success)
+				const QuotaStatus lqs = TryConsumeLlm(p->limits.dailyLlmLimit);
+				if (lqs == QuotaStatus::LimitReached)
 				{
-					quota.llmHeld = false;
-					if (!lr.mayHaveBeenBilled) RefundLlm();
-					feedback = L"AI 点评失败：" + lr.error;
+					feedback = L"（今日大模型调用次数已达上限，无法生成本次点评，请查看评分。）";
+				}
+				else if (lqs == QuotaStatus::WriteFailed)
+				{
+					feedback = L"（无法更新每日大模型调用次数统计，可能 SpeakCraft.ini 没有写权限，本次点评未生成。）";
 				}
 				else
 				{
-					quota.llmHeld = false;
-					feedback = lr.content;
-					feedbackGenerated = true;
+					quota.llmHeld = true;
+					PostStatus(p->hwnd, L"正在生成 AI 教学点评…");
+					const std::wstring prompt = BuildPrompt(p->refText, er.rawJson);
+					// 进入 AskText 后请求可能已经发出；若后续出现未捕获异常，额度按可能已计费保守保留。
+					llmMayHaveBeenBilled = true;
+					LlmResult lr = AskText(p->llm, prompt);
+					if (!lr.success)
+					{
+						quota.llmHeld = false;
+						if (!lr.mayHaveBeenBilled) RefundLlm();
+						feedback = L"AI 点评失败：" + lr.error;
+					}
+					else
+					{
+						quota.llmHeld = false;
+						feedback = lr.content;
+						feedbackGenerated = true;
+					}
 				}
 			}
 		}
+		catch (...)
+		{
+			// 评分已经通过 WM_APP_EVAL_SCORE 推送，点评阶段的异常不能升级成“评测失败”弹窗，
+			// 否则界面会同时显示成绩和评测失败。这里转为点评失败文本并正常结束流程。
+			if (quota.llmHeld)
+			{
+				quota.llmHeld = false;
+				if (!llmMayHaveBeenBilled) RefundLlm();
+			}
+			feedbackGenerated = false;
+			try
+			{
+				feedback = L"AI 点评生成失败：处理过程发生异常（评分不受影响，请稍后重试）。";
+			}
+			catch (...) {}
+		}
 
 		// 点评生成完毕后单独推送，更新点评区并恢复界面；wParam 表示是否真正生成了点评。
-		PostMessageW(p->hwnd, WM_APP_EVAL_FEEDBACK, feedbackGenerated ? 1 : 0,
-			(LPARAM) new std::wstring(std::move(feedback)));
+		// 这里已经推送过评分，分配/发送点评消息的异常也必须在本阶段消化，不能冒泡成“评测失败”。
+		try
+		{
+			auto* feedbackMsg = new std::wstring(std::move(feedback));
+			if (!::PostMessageW(p->hwnd, WM_APP_EVAL_FEEDBACK, feedbackGenerated ? 1 : 0,
+				reinterpret_cast<LPARAM>(feedbackMsg)))
+				delete feedbackMsg;
+		}
+		catch (...)
+		{
+			::PostMessageW(p->hwnd, WM_APP_EVAL_FEEDBACK, 0, 0);
+		}
 	}
 
 	DWORD WINAPI ProcessThread(LPVOID lp)
@@ -1456,19 +1564,34 @@ namespace
 		catch (const std::exception& e)
 		{
 			// 后台线程未捕获异常会直接终止进程；这里兜底成一次普通失败消息，保证界面能恢复且内存释放。
-			const std::wstring err = L"处理过程发生异常：" + nlohmann::utf8_to_wide(e.what());
-			if (freeMode)
-				PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, (LPARAM) new ChatFlowResult{ false, err, L"" });
-			else
-				PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM) new EvalFlowResult{ false, err });
+			try
+			{
+				const std::wstring err = L"处理过程发生异常：" + nlohmann::utf8_to_wide(e.what());
+				if (freeMode)
+					PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, (LPARAM) new ChatFlowResult{ false, err, L"" });
+				else
+					PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM) new EvalFlowResult{ false, err });
+			}
+			catch (...)
+			{
+				// 连错误消息都分配失败时，至少发空消息让界面解除 busy 状态。
+				::PostMessageW(hwnd, freeMode ? WM_APP_CHAT_RESULT : WM_APP_EVAL_RESULT, 0, 0);
+			}
 		}
 		catch (...)
 		{
-			const std::wstring err = L"处理过程发生未知异常，请重试。";
-			if (freeMode)
-				PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, (LPARAM) new ChatFlowResult{ false, err, L"" });
-			else
-				PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM) new EvalFlowResult{ false, err });
+			try
+			{
+				const std::wstring err = L"处理过程发生未知异常，请重试。";
+				if (freeMode)
+					PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, (LPARAM) new ChatFlowResult{ false, err, L"" });
+				else
+					PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM) new EvalFlowResult{ false, err });
+			}
+			catch (...)
+			{
+				::PostMessageW(hwnd, freeMode ? WM_APP_CHAT_RESULT : WM_APP_EVAL_RESULT, 0, 0);
+			}
 		}
 		delete p;
 		return 0;
@@ -1527,17 +1650,29 @@ namespace
 		ClearResultUi(hwnd);
 		SetStatus(hwnd, L"处理中…");
 
-		auto* p = new ProcessParams();
-		p->hwnd = hwnd;
-		p->wav = std::move(wav);
-		p->freeMode = g_freeMode;
-		p->eval = g_eval;   // 配置快照
-		p->llm = g_llm;
-		p->limits = g_limits;
-		p->chatHistory = g_chatHistory;
-		if (!g_freeMode)
+		ProcessParams* p = nullptr;
+		try
 		{
-			g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, p->refText);
+			p = new ProcessParams();
+			p->hwnd = hwnd;
+			p->wav = std::move(wav);
+			p->freeMode = g_freeMode;
+			p->eval = g_eval;   // 配置快照
+			p->llm = g_llm;
+			p->limits = g_limits;
+			p->chatHistory = g_chatHistory;
+			if (!g_freeMode)
+			{
+				g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, p->refText);
+			}
+		}
+		catch (...)
+		{
+			// 在 UI 线程拷贝配置/历史或构造参数时内存不足：必须恢复界面，不能让异常逃出对话框过程。
+			delete p;
+			EndProcessing(hwnd);
+			SetStatus(hwnd, L"准备处理任务时内存不足，请稍后重试。");
+			return;
 		}
 
 		HANDLE hThread = CreateThread(nullptr, 0, ProcessThread, p, 0, nullptr);
@@ -1719,7 +1854,7 @@ namespace
 		_snwprintf_s(buf, _TRUNCATE, L"完整度：%.1f", r.comp);
 		SetDlgItemTextW(hwnd, IDC_COMPLETION_STATIC, buf);
 		SetDlgItemTextW(hwnd, IDC_WORDS_STATIC, r.wordsText.c_str());
-		SetStatus(hwnd, L"评测完成。");
+		SetStatus(hwnd, L"评分已生成，正在等待 AI 教学点评…");
 	}
 
 	void HandleEvalFeedback(HWND hwnd, const std::wstring& feedback, bool generated)
@@ -1913,6 +2048,19 @@ namespace
 			}
 			return TRUE;
 		}
+		case WM_APP_SPEECH_STOPPED: {
+			// 停止操作等待超时后，线程真正退出时发出的补偿通知：即使 StopSpeaking 没等到，
+			// 也能自动把按钮和 g_speaking 复位，避免界面永久卡在“停止朗读”。
+			if (!g_speaking || static_cast<unsigned>(wp) != g_speechGeneration.load()) return TRUE;
+			WaitAndReleaseHandle(g_speechThread, 2000);
+			g_speaking = false;
+			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
+			if (!g_processing && !g_recorder.IsRecording())
+			{
+				SetStatus(hwnd, L"已停止朗读。");
+			}
+			return TRUE;
+		}
 		case WM_APP_SPEECH_DONE: {
 			// 手动停止后或上一轮线程的延迟通知：generation 不匹配或当前未在朗读则忽略。
 			if (!g_speaking || static_cast<unsigned>(wp) != g_speechGeneration.load()) return TRUE;
@@ -1974,6 +2122,10 @@ namespace
 				SetStatus(hwnd, L"评测失败，请检查密钥/网络后重试。");
 				delete r;
 			}
+			else
+			{
+				SetStatus(hwnd, L"评测失败，请重试。");
+			}
 			UpdateUsage(hwnd);
 			EndProcessing(hwnd);
 			return TRUE;
@@ -1995,6 +2147,13 @@ namespace
 				HandleEvalFeedback(hwnd, *s, wp != 0);
 				delete s;
 			}
+			else
+			{
+				// 点评消息本身分配失败（极端内存不足）：评分已显示，这里只补一条说明并复位界面。
+				SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"AI 点评生成失败：内存不足，请稍后重试。");
+				SetStatus(hwnd, L"评测完成（未生成 AI 教学点评）。点击“朗读示范”可听标准发音。");
+				UpdateUsage(hwnd);
+			}
 			EndProcessing(hwnd);
 			return TRUE;
 		}
@@ -2004,6 +2163,11 @@ namespace
 			{
 				HandleChatResult(hwnd, *r);
 				delete r;
+			}
+			else
+			{
+				SetStatus(hwnd, L"自由对话处理失败，请重试。");
+				UpdateUsage(hwnd);
 			}
 			EndProcessing(hwnd);
 			return TRUE;
