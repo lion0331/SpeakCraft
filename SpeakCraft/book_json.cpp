@@ -66,13 +66,13 @@ bool DecodeUtf16Bom(const std::string& bytes, bool bigEndian, std::string& outUt
 // error 非空表示读取/解码失败；空文件返回空串且 error 为空，由调用方按“文件为空”提示。
 std::string ReadAllText(const std::wstring& path, std::wstring& error) {
     error.clear();
-    constexpr std::streamoff kMaxBookFileBytes = 8 * 1024 * 1024;
+    constexpr std::streamoff kMaxBookFileBytes = 64LL * 1024 * 1024;
     std::ifstream file(path, std::ios::binary);
     if (!file) { error = L"无法打开文件"; return ""; }
     file.seekg(0, std::ios::end);
     const std::streamoff size = file.tellg();
     if (size < 0) { error = L"无法读取文件大小"; return ""; }
-    if (size > kMaxBookFileBytes) { error = L"文件超过 8MB 上限"; return ""; }
+    if (size > kMaxBookFileBytes) { error = L"文件超过 64MB 上限"; return ""; }
     file.seekg(0, std::ios::beg);
     std::string bytes(static_cast<size_t>(size), '\0');
     if (size > 0 && !file.read(bytes.data(), static_cast<std::streamsize>(size))) {

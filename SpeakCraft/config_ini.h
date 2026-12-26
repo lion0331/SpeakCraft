@@ -68,3 +68,6 @@ bool ConfigHasDecryptFailure();
 
 // 加载配置时跨日用量清零是否失败（例如 exe 目录只读或无写权限）。
 bool ConfigUsageResetFailed();
+
+// 最近一次 SaveConfig 是否在保存成功后未能恢复 INI 原有的只读属性。
+bool ConfigReadonlyRestoreFailed();

@@ -410,6 +410,12 @@ namespace
 		{
 			SetDlgItemTextW(hwnd, IDC_SENTENCE_STATIC, L"（本课暂无句子）");
 		}
+		// 句子框是多行只读编辑框，切句/切换课程后滚回顶部，避免停留在上一句的滚动位置。
+		if (HWND sentenceEdit = GetDlgItem(hwnd, IDC_SENTENCE_STATIC))
+		{
+			SendMessageW(sentenceEdit, EM_SETSEL, 0, 0);
+			SendMessageW(sentenceEdit, EM_SCROLLCARET, 0, 0);
+		}
 	}
 
 	// 只有线程确实已退出（WAIT_OBJECT_0）才关闭句柄；超时则保留句柄，供下次重试或程序退出时继续等待。
@@ -1205,7 +1211,7 @@ namespace
 
 			if (stopped)
 			{
-				// 停止路径也必须发终态通知：StopRecordPlayback 5 秒等待超时后，
+				// 停止路径也必须发终态通知：StopRecordPlayback 等待超时后，
 				// 这条补偿消息能在旧线程真正退出时自动复位按钮和 g_playingRecording;
 				// 与朗读的 WM_APP_SPEECH_STOPPED 保持一致。
 				postStopped();
@@ -1451,6 +1457,9 @@ namespace
 
 	void StripInlineMarkdownSymbols(std::wstring& line)
 	{
+		auto isAsciiAlnum = [](wchar_t c) {
+			return (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+		};
 		std::wstring cleaned;
 		cleaned.reserve(line.size());
 		for (size_t i = 0; i < line.size();)
@@ -1465,21 +1474,46 @@ namespace
 				i += 2;
 				continue;
 			}
-			// 保留行首 "* " 列表标记供后续统一成圆点；其余单个 * 强调符号去掉。
-			if (line[i] == L'*' && !(i == 0 && i + 1 < line.size() && line[i + 1] == L' '))
+			// 保留行首 "* " 列表标记供后续统一成圆点。
+			if (line[i] == L'*' && i == 0 && i + 1 < line.size() && line[i + 1] == L' ')
 			{
-				++i;
+				cleaned.push_back(line[i++]);
 				continue;
 			}
-			// 简单 Markdown 链接 [文字](地址) 转为“文字 (地址)”，避免编辑框里裸露方括号/圆括号。
+			// 单个 * 只在像 Markdown 强调符号时去掉（至少一侧紧邻非空白），
+			// 保留 "2 * 3"、"a * b"、"2*3" 这类普通算术/文本里的乘号。
+			if (line[i] == L'*')
+			{
+				const bool prevNonSpace = i > 0 && line[i - 1] != L' ' && line[i - 1] != L'\t';
+				const bool nextNonSpace = i + 1 < line.size() &&
+					line[i + 1] != L' ' && line[i + 1] != L'\t';
+				const bool bothAlnum = i > 0 && i + 1 < line.size() &&
+					isAsciiAlnum(line[i - 1]) && isAsciiAlnum(line[i + 1]);
+				if ((prevNonSpace || nextNonSpace) && !bothAlnum)
+				{
+					++i;
+					continue;
+				}
+			}
+			// 简单 Markdown 链接 [文字](地址) 转为“文字 (地址)”，地址里的括号按配对跳过。
 			if (line[i] == L'[')
 			{
 				const size_t closeLabel = line.find(L']', i + 1);
 				if (closeLabel != std::wstring::npos && closeLabel + 1 < line.size() &&
 					line[closeLabel + 1] == L'(')
 				{
-					const size_t closeUrl = line.find(L')', closeLabel + 2);
-					if (closeUrl != std::wstring::npos && closeLabel > i + 1 && closeUrl > closeLabel + 2)
+					size_t closeUrl = closeLabel + 2;
+					int parenDepth = 0;
+					for (; closeUrl < line.size(); ++closeUrl)
+					{
+						if (line[closeUrl] == L'(') ++parenDepth;
+						else if (line[closeUrl] == L')')
+						{
+							if (parenDepth == 0) break;
+							--parenDepth;
+						}
+					}
+					if (closeUrl < line.size() && closeLabel > i + 1 && closeUrl > closeLabel + 2)
 					{
 						cleaned.append(line, i + 1, closeLabel - i - 1);
 						cleaned += L" (";
@@ -1547,8 +1581,9 @@ namespace
 
 	std::wstring BuildPrompt(const std::wstring& refText, const std::string& evalJson)
 	{
-		// 评测原始 JSON 来自外部服务，限制送入提示词的长度，避免异常超大响应放大请求体和费用。
-		constexpr size_t kMaxPromptEvalJsonBytes = 32u * 1024u;
+		// 评测原始 JSON 来自外部服务，放宽到 8MB 以容纳超长句子的逐词评测数据；
+		// 仅在异常超大响应时截断，避免请求体和费用失控。
+		constexpr size_t kMaxPromptEvalJsonBytes = 8u * 1024u * 1024u;
 		std::string evalJsonForPrompt = evalJson;
 		if (evalJsonForPrompt.size() > kMaxPromptEvalJsonBytes)
 		{
@@ -1572,7 +1607,7 @@ namespace
 			L"输出简洁、适合英语口语学习，不要废话。";
 	}
 
-	constexpr size_t kMaxDisplayWords = 24;
+	constexpr size_t kMaxDisplayWords = 4096;
 
 	std::wstring BuildWordsText(const EvalResult& er)
 	{
@@ -2733,12 +2768,24 @@ namespace
 			}
 			if (!StopRecordPlayback(hwnd))
 			{
-				MessageBoxW(hwnd, L"录音播放线程仍在收尾，请稍后重试关闭。", L"SpeakCraft", MB_ICONINFORMATION);
+				const int answer = MessageBoxW(hwnd,
+					L"录音播放线程仍在收尾（音频设备可能卡住）。\n是否强制退出 SpeakCraft？",
+					L"SpeakCraft", MB_ICONWARNING | MB_YESNO);
+				if (answer == IDYES)
+				{
+					::ExitProcess(0);
+				}
 				return TRUE;
 			}
 			if (!StopSpeaking(hwnd, false))
 			{
-				MessageBoxW(hwnd, L"朗读播放线程仍在收尾，请稍后重试关闭。", L"SpeakCraft", MB_ICONINFORMATION);
+				const int answer = MessageBoxW(hwnd,
+					L"朗读播放线程仍在收尾（语音合成或音频设备可能卡住）。\n是否强制退出 SpeakCraft？",
+					L"SpeakCraft", MB_ICONWARNING | MB_YESNO);
+				if (answer == IDYES)
+				{
+					::ExitProcess(0);
+				}
 				return TRUE;
 			}
 			if (g_recorder.IsRecording() || g_recordStartTick != 0 || g_recordStopTick != 0)
@@ -2853,7 +2900,11 @@ namespace
 			g_eval = std::move(eval);
 			g_llm = std::move(llm);
 			g_limits = limits;
-			if (ConfigHasDecryptFailure())
+			if (ConfigReadonlyRestoreFailed())
+			{
+				MessageBoxW(hwnd, L"设置已保存，但恢复 SpeakCraft.ini 的只读属性失败，请检查文件权限。", L"提示", MB_ICONWARNING);
+			}
+			else if (ConfigHasDecryptFailure())
 			{
 				MessageBoxW(hwnd, L"其余设置已保存；无法解密的旧密钥仍保留原密文，请重新填写对应密钥。", L"提示", MB_ICONINFORMATION);
 			}

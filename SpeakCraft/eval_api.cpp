@@ -402,14 +402,17 @@ namespace
    // 不能只依赖 strtod 的结束指针，因为含嵌入 NUL 的字符串会提前截断。
    size_t p = b;
    if (s[p] == '+' || s[p] == '-') ++p;
-   bool hasDigit = false;
-   while (p < e && s[p] >= '0' && s[p] <= '9') { ++p; hasDigit = true; }
+   // 严格十进制整数部分必须有数字，不允许 ".5"；小数部分也不能为空，不允许 "5."。
+   bool hasIntDigit = false;
+   while (p < e && s[p] >= '0' && s[p] <= '9') { ++p; hasIntDigit = true; }
+   if (!hasIntDigit) return false;
    if (p < e && s[p] == '.')
    {
     ++p;
-    while (p < e && s[p] >= '0' && s[p] <= '9') { ++p; hasDigit = true; }
+    bool hasFracDigit = false;
+    while (p < e && s[p] >= '0' && s[p] <= '9') { ++p; hasFracDigit = true; }
+    if (!hasFracDigit) return false;
    }
-   if (!hasDigit) return false;
    if (p < e && (s[p] == 'e' || s[p] == 'E'))
    {
     ++p;
@@ -605,7 +608,7 @@ namespace
   std::string lastResultRaw;
  };
 
- constexpr size_t kMaxSoeBufferBytes = 4u * 1024u * 1024u; // 单次评测未消费文本上限 4MB
+ constexpr size_t kMaxSoeBufferBytes = 16u * 1024u * 1024u; // 单次评测未消费文本上限 16MB（长句逐词结果更大）
 
  // 旧版智聆 WebSocket 的 result 字符串是 "{SuggestedScore:-0.36 Words:[{Word:窗 Tag:0}]}"
  // 这种非标准“类 JSON”文本（键无引号、无逗号）。这里把它规范化为标准 JSON，
@@ -1206,6 +1209,7 @@ struct WinHttpHandleGuard
    const DWORD rem = remainingRecvTimeoutMs();
    if (rem == 0)
    {
+    webSocketGuard.sendClose = false; // 已到总截止时间，清理时不再等待关闭握手
     if (res.error.empty()) res.error = L"评测超时，已到总截止时间";
     return false;
    }
@@ -1214,6 +1218,7 @@ struct WinHttpHandleGuard
    // session 级接收超时继续约束后续接收，且不会因为升级后的请求句柄不支持下述设置而误报失败。
    if (!::WinHttpSetTimeouts(hSession, rem, rem, rem, rem))
    {
+    webSocketGuard.sendClose = false;
     res.error = L"收紧网络超时失败，错误码 " + std::to_wstring(::GetLastError());
     return false;
    }
@@ -1356,6 +1361,7 @@ struct WinHttpHandleGuard
    {
     if (::GetTickCount64() >= totalDeadline)
     {
+     webSocketGuard.sendClose = false;
      res.error = L"评测握手超时，未在设定总时长内收到服务端确认";
      goto cleanup;
     }
@@ -1382,6 +1388,7 @@ struct WinHttpHandleGuard
     }
     if (err != ERROR_SUCCESS)
     {
+     webSocketGuard.sendClose = false;
      res.error = L"读取握手响应失败，错误码 " + std::to_wstring(err);
      goto cleanup;
     }
@@ -1399,6 +1406,7 @@ struct WinHttpHandleGuard
      handshakeText.append(reinterpret_cast<const char*>(recvBuf.data()), bytesRead);
      if (handshakeText.size() > kMaxSoeBufferBytes)
      {
+      webSocketGuard.sendClose = false;
       res.error = L"评测握手响应数据过大，已中止";
       goto cleanup;
      }
@@ -1507,6 +1515,7 @@ struct WinHttpHandleGuard
     if (rx.finalSeen) break;
     if (::GetTickCount64() >= totalDeadline)
     {
+     webSocketGuard.sendClose = false;
      res.error = L"接收评测结果超时（超过设定的总超时时间）";
      goto cleanup;
     }
@@ -1533,9 +1542,9 @@ struct WinHttpHandleGuard
     }
     if (err != ERROR_SUCCESS)
     {
-     // 只有已收到 final=1 才算正常结束；仅收到中间 result 时连接超时/断开都按失败处理。
      if (!rx.finalSeen)
      {
+      webSocketGuard.sendClose = false;
       res.error = L"接收评测结果失败，错误码 " + std::to_wstring(err);
       goto cleanup;
      }
@@ -1556,6 +1565,7 @@ struct WinHttpHandleGuard
      textBuf.append(reinterpret_cast<const char*>(recvBuf.data()), bytesRead);
      if (textBuf.size() > kMaxSoeBufferBytes)
      {
+      webSocketGuard.sendClose = false;
       res.error = L"评测响应数据过大（未形成完整 JSON），已中止";
       goto cleanup;
      }

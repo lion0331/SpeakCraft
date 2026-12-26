@@ -37,6 +37,7 @@ bool g_decryptFailedSecretId = false;
 bool g_decryptFailedSecretKey = false;
 bool g_decryptFailedLlmKey = false;
 bool g_usageResetFailed = false;
+bool g_readonlyRestoreFailed = false;
 
 // 跨进程/多实例额度计数锁：避免两个 SpeakCraft 实例同时读改写 INI 导致突破每日上限。
 class ScopedQuotaLock {
@@ -407,6 +408,7 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
  if (limits.dailyLlmLimit > 10000) limits.dailyLlmLimit = 10000;
 
  g_usageResetFailed = !locked || !ResetUsageIfNeeded();
+ g_readonlyRestoreFailed = false;
 }
 
 bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limits) {
@@ -544,8 +546,12 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
   // 保存已证明配置目录可写，顺带刷新跨日用量清零状态，避免旧的“可能无写入权限”提示长期残留。
   g_usageResetFailed = !ResetUsageIfNeeded();
   // 只读属性是用户主动设置的，所有需要写入的收尾完成后再恢复，保持“临时清除”的语义。
+  g_readonlyRestoreFailed = false;
   if (clearedReadonlyForReplace && attrs != INVALID_FILE_ATTRIBUTES) {
-   ::SetFileAttributesW(iniPath.c_str(), attrs);
+   if (!::SetFileAttributesW(iniPath.c_str(), attrs)) {
+    // 保存内容已经成功；仅记录属性恢复失败，由设置界面提醒用户检查文件权限。
+    g_readonlyRestoreFailed = true;
+   }
   }
   return true;
  }
@@ -618,6 +624,10 @@ bool ConfigHasDecryptFailure() {
 
 bool ConfigUsageResetFailed() {
  return g_usageResetFailed;
+}
+
+bool ConfigReadonlyRestoreFailed() {
+ return g_readonlyRestoreFailed;
 }
 
 std::wstring GetUsageText(const Limits& limits) {

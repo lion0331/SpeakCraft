@@ -42,7 +42,7 @@ private:
 
     HANDLE m_thread = nullptr;
     // 线程只持有 SharedState 的引用，不再访问 WasapiRecorder 对象本身；
-    // 即使极端情况下析构走了 TerminateThread 兜底，也不会出现线程访问已析构 this 的释放后使用。
+    // 析构时只等待线程结束、不强制终止线程，避免线程访问已释放的 this 或状态。
     std::shared_ptr<SharedState> m_state;
     // 记录最近一次 Start() 的失败原因。Start 在“正在录音/上一次线程仍收尾”时不能写入
     // 活动线程共享的 SharedState::error，否则会污染那次有效录音；该字段同时保证
