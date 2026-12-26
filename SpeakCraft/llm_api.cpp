@@ -57,8 +57,6 @@ std::wstring NormalizeEndpoint(const std::wstring& endpoint) {
  // 去掉 path 末尾多余的斜杠。
  while (!path.empty() && path.back() == L'/') path.pop_back();
 
- const std::wstring lowerPath = ToLower(path);
- // 精确比较主机名（去掉 userinfo/端口，IPv6 保留方括号形式），避免 evil-dashscope.aliyuncs.com.evil 之类后缀误匹配。
  std::wstring hostPort = base;
  const size_t baseScheme = hostPort.find(L"://");
  if (baseScheme != std::wstring::npos) hostPort = hostPort.substr(baseScheme + 3);
@@ -76,9 +74,13 @@ std::wstring NormalizeEndpoint(const std::wstring& endpoint) {
 
  // 阿里云百炼 DashScope 的 OpenAI 兼容路径必须带 /compatible-mode/v1。
  // 仅当用户只填了域名/根路径时自动补全，避免把用户明确填写的其他路径拼坏。
- if (isDashScope && (path.empty() || path == L"/") &&
-  lowerPath.find(L"/compatible-mode/") == std::wstring::npos) {
+ if (isDashScope && path.empty()) {
   path = L"/compatible-mode/v1";
+ }
+ // 只填到 /compatible-mode 时同样补上 /v1，避免拼成 /compatible-mode/chat/completions。
+ std::wstring lowerPath = ToLower(path);
+ if (isDashScope && lowerPath == L"/compatible-mode") {
+  path += L"/v1";
  }
 
  // 如果用户填的是 .../v1 之类的 base，则补 /chat/completions；
@@ -251,9 +253,10 @@ LlmModelKind DetectModelKind(const LlmConfig& cfg) {
 
  std::wstring m = ToLower(cfg.model);
  // 多模态模型常见关键字（补充了 llava / minicpm-o / audio 等常见命名）。
- if (ContainsAny(m, {L"omni", L"audio", L"vision", L"realtime", L"4o", L"4v", L"gemini",
+ // 4o/4v 较短，按模型名分隔符边界匹配，避免普通模型名中偶然出现这两个字符被误判。
+ if (ContainsAny(m, {L"omni", L"audio", L"vision", L"realtime", L"gemini",
  L"pixtral", L"llava", L"minicpm-o", L"internvl", L"step-audio", L"qvq", L"molmo", L"video"}) ||
- ContainsModelToken(m, L"vl")) {
+ ContainsModelToken(m, L"vl") || ContainsModelToken(m, L"4o") || ContainsModelToken(m, L"4v")) {
  return LlmModelKind::Multimodal;
  }
  return LlmModelKind::Text;

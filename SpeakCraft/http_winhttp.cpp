@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -16,6 +17,7 @@ constexpr size_t kMaxResponseBytes = 16u * 1024u * 1024u; // 16MB 响应体上�
 
 std::wstring Utf8ToWide(const std::string& s) {
  if (s.empty()) return L"";
+ if (s.size() > static_cast<size_t>(INT_MAX)) return L"";
  int len = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
  if (len <= 0) return L"";
  std::wstring out(len, L'\0');
@@ -96,15 +98,32 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
  };
 
  // 去掉可能存在的 userinfo（user:pass@host），虽然本项目不会用到。
+ // 在去掉 userinfo 之前先拒绝控制字符、空白和反斜杠，避免 url 解析器与 WinHTTP 对反斜杠等字符理解不一致。
+ for (wchar_t ch : hostPort) {
+  if (ch <= 0x20 || ch == 0x7F || ch == L'\\') return false;
+ }
  size_t atPos = hostPort.rfind(L'@');
  if (atPos != std::wstring::npos) hostPort = hostPort.substr(atPos + 1);
 
  parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+ auto hasBadHostChar = [](const std::wstring& h) {
+  for (wchar_t ch : h) {
+   if (ch <= 0x20 || ch == 0x7F || ch == L'\\' || ch == L'@' || ch == L'/' ||
+       ch == L'?' || ch == L'#' || ch == L'[' || ch == L']')
+    return true;
+  }
+  return false;
+ };
  if (!hostPort.empty() && hostPort.front() == L'[') {
  // IPv6 字面量：[::1]:443
  size_t close = hostPort.find(L']');
  if (close == std::wstring::npos) return false;
  parts.host = LowerWide(hostPort.substr(1, close - 1));
+ for (wchar_t ch : parts.host) {
+  if (!((ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f') ||
+        ch == L':' || ch == L'.' || ch == L'%'))
+   return false;
+ }
  if (close + 1 < hostPort.size()) {
   if (hostPort[close + 1] != L':' || !parsePort(hostPort.substr(close + 2), parts.port)) return false;
  }
@@ -118,8 +137,12 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
  }
  if (parts.host.find(L':') != std::wstring::npos) return false; // 未加方括号的 IPv6 字面量非法
  }
-
- return !parts.host.empty();
+ if (parts.host.empty() || hasBadHostChar(parts.host)) return false;
+ // 路径中的控制字符/空白不可能是合法 HTTP 请求目标，提前拒绝避免与 WinHTTP 内部解析产生差异。
+ for (wchar_t ch : parts.path) {
+  if (ch <= 0x20 || ch == 0x7F) return false;
+ }
+ return true;
 }
 
 bool IsPreSendFailure(DWORD err) {

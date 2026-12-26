@@ -2,6 +2,7 @@
 #include "config_ini.h"
 
 #include <windows.h>
+#include <mmreg.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 
@@ -34,6 +35,7 @@ namespace
  std::string WideToUtf8(const std::wstring& wstr)
  {
   if (wstr.empty()) return "";
+  if (wstr.size() > static_cast<size_t>(INT_MAX)) return "";
   int sz = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), (int)wstr.size(), nullptr, 0, nullptr, nullptr);
   if (sz <= 0) return "";
   std::string res(sz, 0);
@@ -44,6 +46,7 @@ namespace
  std::wstring Utf8ToWide(const std::string& u8)
  {
   if (u8.empty()) return L"";
+  if (u8.size() > static_cast<size_t>(INT_MAX)) return L"";
   int sz = MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), (int)u8.size(), nullptr, 0);
   if (sz <= 0) return L"";
   std::wstring res(sz, 0);
@@ -123,15 +126,26 @@ namespace
  // BCrypt HMAC‑SHA1
  bool BcryptHmacSha1(const std::string& key, const std::string& data, std::vector<uint8_t>& outHash, std::wstring* diag)
  {
-  BCRYPT_ALG_HANDLE hAlg = nullptr;
-  BCRYPT_HASH_HANDLE hHash = nullptr;
+  if (key.size() > 0xFFFFFFFFull || data.size() > 0xFFFFFFFFull)
+  {
+   if (diag) *diag = L"HMAC 输入数据过大";
+   return false;
+  }
+  struct AlgGuard {
+   BCRYPT_ALG_HANDLE h = nullptr;
+   ~AlgGuard() { if (h) ::BCryptCloseAlgorithmProvider(h, 0); }
+  } algGuard;
+  struct HashGuard {
+   BCRYPT_HASH_HANDLE h = nullptr;
+   ~HashGuard() { if (h) ::BCryptDestroyHash(h); }
+  } hashGuard;
   ULONG hashObjLen = 0;
   ULONG propResult = 0;
   std::vector<uint8_t> hashObjBuf;
   const ULONG hashOutLen = 20;
   outHash.assign(hashOutLen, 0);
 
-  LONG st = ::BCryptOpenAlgorithmProvider(&hAlg, L"SHA1", nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG);
+  LONG st = ::BCryptOpenAlgorithmProvider(&algGuard.h, L"SHA1", nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG);
   if (st != 0)
   {
    if (diag) *diag = HexStatus(L"BCryptOpenAlgorithmProvider", st);
@@ -142,7 +156,7 @@ namespace
   do
   {
    // CNG 要求 pcbResult 不能为空，否则返回 STATUS_INVALID_PARAMETER。
-   st = ::BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH,
+   st = ::BCryptGetProperty(algGuard.h, BCRYPT_OBJECT_LENGTH,
                             reinterpret_cast<PUCHAR>(&hashObjLen), sizeof(hashObjLen),
                             &propResult, 0);
    if (st != 0 || hashObjLen == 0 || propResult != sizeof(ULONG))
@@ -152,25 +166,25 @@ namespace
    }
 
    hashObjBuf.resize(hashObjLen);
-   st = ::BCryptCreateHash(hAlg, &hHash, hashObjBuf.data(), hashObjLen,
+   st = ::BCryptCreateHash(algGuard.h, &hashGuard.h, hashObjBuf.data(), hashObjLen,
                            reinterpret_cast<PUCHAR>(const_cast<char*>(key.data())),
-                           (ULONG)key.size(), 0);
+                           static_cast<ULONG>(key.size()), 0);
    if (st != 0)
    {
     if (diag) *diag = HexStatus(L"BCryptCreateHash", st);
     break;
    }
 
-   st = ::BCryptHashData(hHash,
+   st = ::BCryptHashData(hashGuard.h,
                          reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
-                         (ULONG)data.size(), 0);
+                         static_cast<ULONG>(data.size()), 0);
    if (st != 0)
    {
     if (diag) *diag = HexStatus(L"BCryptHashData", st);
     break;
    }
 
-   st = ::BCryptFinishHash(hHash, outHash.data(), hashOutLen, 0);
+   st = ::BCryptFinishHash(hashGuard.h, outHash.data(), hashOutLen, 0);
    if (st != 0)
    {
     if (diag) *diag = HexStatus(L"BCryptFinishHash", st);
@@ -180,19 +194,18 @@ namespace
    ok = true;
   } while (false);
 
-  if (hHash) ::BCryptDestroyHash(hHash);
-  ::BCryptCloseAlgorithmProvider(hAlg, 0);
   return ok;
  }
 
  std::string Base64Encode(const uint8_t* data, size_t len)
  {
   if (len == 0) return "";
+  if (len > 0xFFFFFFFFull) return "";
   DWORD outLen = 0;
-  if (!CryptBinaryToStringA(data, (DWORD)len, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &outLen))
+  if (!CryptBinaryToStringA(data, static_cast<DWORD>(len), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &outLen))
    return "";
   std::string res(outLen, 0);
-  if (!CryptBinaryToStringA(data, (DWORD)len, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &res[0], &outLen))
+  if (!CryptBinaryToStringA(data, static_cast<DWORD>(len), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &res[0], &outLen))
    return "";
   while (!res.empty() && (res.back() == '\0' || res.back() == '\r' || res.back() == '\n'))
    res.pop_back();
@@ -364,9 +377,31 @@ namespace
  {
   if (!obj.is_object() || !obj.contains(key)) return false;
   const auto& v = obj[key];
-  if (!v.is_number()) return false;
-  out = v.get<double>();
-  return std::isfinite(out);
+  if (v.is_number())
+  {
+   out = v.get<double>();
+   return std::isfinite(out);
+  }
+  // 兼容部分接口版本把 0~100 分数写成字符串（如 "88.5"）；只接受完整、有限数值，
+  // 不接受 "bad"、"88abc"、空串、十六进制等；null/布尔/数组仍判无效。
+  if (v.is_string())
+  {
+   const std::string s = v.get<std::string>();
+   size_t b = 0, e = s.size();
+   while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+   while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+   if (b == e || e - b > 64) return false;
+   const std::string t = s.substr(b, e - b);
+   if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) return false;
+   char* end = nullptr;
+   errno = 0;
+   const double d = std::strtod(t.c_str(), &end);
+   if (errno == ERANGE || !end || end == t.c_str() || *end != '\0' || !std::isfinite(d))
+    return false;
+   out = d;
+   return true;
+  }
+  return false;
  }
 
  int ReadIntField(const nlohmann::json& obj, const char* key, int def)
@@ -928,15 +963,34 @@ namespace
    if (finalFlag == 1)
    {
     state.finalSeen = true;
-    // 最终帧必须自己携带有效的 result，不能沿用此前中间帧的旧结果：
-    // 否则 final=1 的空帧、缺 result 或 result=null/"" 会被误判为最终成功。
+    // 腾讯智聆官方 WebSocket 文档中的最终帧示例是 {"code":0,"message":"success",...,"final":1}，
+    // 结果在之前的中间帧里。因此：
+    //   - final 帧自己带有效 result：已解析成功；
+    //   - final 帧不带 result/null/空串：只要此前有有效结果且没有更新的解析错误，就保留该结果；
+    //   - final 帧显式带坏 result（如 {}、缺评分字段、非 JSON 字符串）：清掉旧结果并报错；
+    //   - 从头到尾都没拿到有效结果：仍判“最终帧未返回有效评测结果”。
     if (!parsedResultThisFrame)
     {
-     state.hasResult = false;
-     state.lastResult = nlohmann::json();
-     state.lastResultRaw.clear();
-     state.resultParseError = true;
-     if (!frameResultError) state.error = L"评测最终帧未返回有效评测结果";
+     if (frameResultError)
+     {
+      state.hasResult = false;
+      state.lastResult = nlohmann::json();
+      state.lastResultRaw.clear();
+      state.resultParseError = true; // 具体错误由上面的 result 类型分支保留
+     }
+     else if (!state.hasResult || state.resultParseError)
+     {
+      state.hasResult = false;
+      state.lastResult = nlohmann::json();
+      state.lastResultRaw.clear();
+      state.resultParseError = true;
+      state.error = L"评测最终帧未返回有效评测结果";
+     }
+     else
+     {
+      state.resultParseError = false;
+      state.error.clear();
+     }
     }
    }
 
@@ -1399,6 +1453,68 @@ cleanup:
   return res;
  }
 
+// 上传前做一次轻量但完整的 WAV 容器校验：主流程虽已用 ParseWavData 验证过录音，
+// 但 EvaluateSpeech 是公共入口，不能把任意字节流当 WAV 发给服务端。
+bool IsValidPcmWavForEval(const std::vector<uint8_t>& wav)
+{
+ if (wav.size() < 44) return false;
+ if (wav[0] != 'R' || wav[1] != 'I' || wav[2] != 'F' || wav[3] != 'F') return false;
+ if (wav[8] != 'W' || wav[9] != 'A' || wav[10] != 'V' || wav[11] != 'E') return false;
+ auto u16 = [&wav](size_t off) -> uint16_t {
+  return static_cast<uint16_t>(wav[off]) | (static_cast<uint16_t>(wav[off + 1]) << 8);
+ };
+ auto u32 = [&wav](size_t off) -> uint32_t {
+  return static_cast<uint32_t>(wav[off]) |
+   (static_cast<uint32_t>(wav[off + 1]) << 8) |
+   (static_cast<uint32_t>(wav[off + 2]) << 16) |
+   (static_cast<uint32_t>(wav[off + 3]) << 24);
+ };
+ bool hasFmt = false;
+ bool hasData = false;
+ size_t pos = 12;
+ while (pos + 8 <= wav.size())
+ {
+  const uint32_t chunkSize = u32(pos + 4);
+  const size_t payload = pos + 8;
+  if (chunkSize > wav.size() - payload) return false;
+  if (wav[pos] == 'f' && wav[pos + 1] == 'm' && wav[pos + 2] == 't' && wav[pos + 3] == ' ' && chunkSize >= 16)
+  {
+   uint16_t tag = u16(payload);
+   if (tag == WAVE_FORMAT_EXTENSIBLE)
+   {
+    if (chunkSize < 40 || u16(payload + 16) < 22) return false;
+    static const uint8_t kPcmSubFormat[16] = {
+     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+     0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+    };
+    for (size_t i = 0; i < 16; ++i)
+     if (wav[payload + 24 + i] != kPcmSubFormat[i]) return false;
+    tag = WAVE_FORMAT_PCM;
+   }
+   if (tag != WAVE_FORMAT_PCM) return false;
+   const uint16_t channels = u16(payload + 2);
+   const uint32_t rate = u32(payload + 4);
+   const uint32_t avg = u32(payload + 8);
+   const uint16_t block = u16(payload + 12);
+   const uint16_t bits = u16(payload + 14);
+   if (channels == 0 || rate == 0 || block == 0 || bits == 0 || (bits % 8) != 0) return false;
+   if (static_cast<uint32_t>(channels) * static_cast<uint32_t>(bits / 8) != block) return false;
+   if (static_cast<uint64_t>(rate) * block != avg) return false;
+   hasFmt = true;
+  }
+  else if (wav[pos] == 'd' && wav[pos + 1] == 'a' && wav[pos + 2] == 't' && wav[pos + 3] == 'a')
+  {
+   if (chunkSize == 0) return false;
+   hasData = true;
+  }
+  const size_t next = payload + static_cast<size_t>(chunkSize) + (chunkSize & 1u);
+  if (next <= pos) return false;
+  pos = next;
+  if (hasFmt && hasData) break;
+ }
+ return hasFmt && hasData;
+}
+
 } // namespace
 
 EvalResult EvaluateSpeech(const EvalConfig& cfg,
@@ -1451,6 +1567,11 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  if (wavData.size() <= 44)
  {
   res.error = L"wav音频数据为空或太短";
+  return res;
+ }
+ if (!IsValidPcmWavForEval(wavData))
+ {
+  res.error = L"wav音频数据格式无效（需要 PCM WAV，且包含完整的 fmt/data 块）";
   return res;
  }
  if (appId == 0)

@@ -30,6 +30,7 @@ namespace nlohmann {
 // ---- 字符串转换辅助（Windows） -------------------------------------------
 inline std::wstring utf8_to_wide(const std::string& utf8) {
     if (utf8.empty()) return L"";
+    if (utf8.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) return L"";
     int len = ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), nullptr, 0);
     if (len <= 0) return L"";
     std::wstring out(len, L'\0');
@@ -39,6 +40,7 @@ inline std::wstring utf8_to_wide(const std::string& utf8) {
 
 inline std::string wide_to_utf8(const std::wstring& wide) {
     if (wide.empty()) return "";
+    if (wide.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) return "";
     int len = ::WideCharToMultiByte(CP_UTF8, 0, wide.data(), (int)wide.size(), nullptr, 0, nullptr, nullptr);
     if (len <= 0) return "";
     std::string out(len, '\0');
@@ -88,12 +90,11 @@ public:
         return p != nullptr && p->find(key) != p->end();
     }
 
+    // 只允许对已有对象做下标访问；非对象时抛错，而不是静默把标量/数组转成空对象，
+    // 避免后续维护时误把解析失败的标量当对象读写。
     json& operator[](const char* key) {
         auto* p = std::get_if<object_t>(&m_value);
-        if (!p) {
-            m_value = object_t{};
-            p = std::get_if<object_t>(&m_value);
-        }
+        if (!p) throw std::runtime_error("json: object subscript on non-object");
         return (*p)[key];
     }
 

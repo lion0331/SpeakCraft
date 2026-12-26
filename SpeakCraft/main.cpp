@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include <windows.h>
+#include <mmreg.h>
 #include <commctrl.h>
 #include <process.h>
 #include <sapi.h>
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,6 +49,7 @@ namespace
 	constexpr UINT WM_APP_RECORD_PLAY_ERROR = WM_APP + 8;
 	constexpr UINT WM_APP_SPEECH_ERROR = WM_APP + 9;
 	constexpr UINT WM_APP_SPEECH_STOPPED = WM_APP + 10;
+	constexpr UINT WM_APP_RECORD_PLAY_STOPPED = WM_APP + 11;
 	constexpr UINT_PTR kRecordPollTimer = 1;
 	// 录音线程异常看门狗：超过 25 秒仍在录制，或手动停止后超过 10 秒仍未退出，就在状态栏提示。
 	ULONGLONG g_recordStartTick = 0;
@@ -86,6 +89,10 @@ namespace
 	bool StopRecordPlayback(HWND hwnd);
 	bool StopSpeaking(HWND hwnd, bool resetButton);
 	void ClearResultUi(HWND hwnd);
+	void ClearLastRecordingUi(HWND hwnd);
+	bool HasRecordableTarget();
+	bool HasPlayableRecording();
+	void RefreshIdleActionButtons(HWND hwnd);
 	bool StopAudioBeforeNavigate(HWND hwnd);
 	bool WaitAndReleaseHandle(HANDLE& h, DWORD timeoutMs);
 	struct SpeechPlayParams
@@ -107,6 +114,19 @@ namespace
 		size_t dataOffset = 0;
 		DWORD dataSize = 0;
 	};
+	// 播放线程的 PCM 与 WAVEHDR 必须一起存活到音频驱动明确归还缓冲区为止。
+	// 若 CloseWaveOutSafely 重试后仍无法关闭设备，线程会故意保留整个对象到进程退出，
+	// 避免栈上 WAVEHDR / 堆上 PCM 在驱动仍引用时被销毁造成释放后使用。
+	struct WaveOutBuffer
+	{
+		HWAVEOUT hWaveOut = nullptr;
+		WAVEHDR hdr{};
+		std::vector<uint8_t> wav;
+	};
+	void AbandonWaveOutBuffer(std::unique_ptr<WaveOutBuffer> buf)
+	{
+		if (buf) (void)buf.release();
+	}
 	bool ParseWavData(const std::vector<uint8_t>& wav, WavInfo& info);
 	bool SynthesizeSpeechToWav(const std::wstring& text, std::vector<uint8_t>& wav, std::wstring& error);
 	void AmplifySpeechWav(std::vector<uint8_t>& wav, const WavInfo& info);
@@ -217,7 +237,9 @@ namespace
 	void UpdateLayoutFont(double scale)
 	{
 		if (!g_hasBaseLogFont) return;
-		scale = (std::max)(scale, 1.0);
+		if (!(scale > 0.0)) return;
+		// 允许按比例缩小：从高 DPI 显示器拖回低 DPI 时控件会变小，字体也必须跟着缩小，
+		// 否则会出现“控件缩小、字体仍保持初始高 DPI 大小”的裁切/拥挤。
 		int target = static_cast<int>(std::lround(g_baseLogFont.lfHeight * scale));
 		if (target == 0) target = g_baseLogFont.lfHeight;
 		if (target > -1) target = -1;
@@ -278,6 +300,7 @@ namespace
 
 	void ApplyMainLayout(HWND hwnd, int clientW, int clientH)
 	{
+		(void)hwnd;
 		if (!g_mainLayoutReady) return;
 		if (clientW <= 0 || clientH <= 0) return;
 		if (g_mainClientInit.right <= 0 || g_mainClientInit.bottom <= 0) return;
@@ -506,7 +529,9 @@ namespace
 	{
 		if (!g_playingRecording && !g_playThread) return true;
 
-		++g_playGeneration; // 使停止前线程可能投递的旧 DONE/ERROR 消息失效
+		// 不递增 generation：这样等待超时后线程真正退出时发送的
+		// WM_APP_RECORD_PLAY_STOPPED 仍与当前轮次匹配，可以自动复位界面。
+		// 新一轮播放会在 TogglePlayRecording 中递增 generation，旧消息随之失效。
 		g_playStopRequested = true;
 		if (g_playStopEvent) ::SetEvent(g_playStopEvent);
 
@@ -561,7 +586,22 @@ namespace
 			if (std::memcmp(wav.data() + pos, "fmt ", 4) == 0 && chunkSize >= 16)
 			{
 				WAVEFORMATEX wf = {};
-				wf.wFormatTag = rd16(payload);
+				WORD formatTag = rd16(payload);
+				if (formatTag == WAVE_FORMAT_EXTENSIBLE)
+				{
+					// WAVEFORMATEXTENSIBLE：cbSize 必须至少覆盖 22 字节扩展，且 SubFormat 必须是 PCM GUID。
+					if (chunkSize < 40 || rd16(payload + 16) < 22) return false;
+					static const uint8_t kPcmSubFormat[16] = {
+						0x01, 0x00, 0x00, 0x00,
+						0x00, 0x00,
+						0x10, 0x00,
+						0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+					};
+					if (std::memcmp(wav.data() + payload + 24, kPcmSubFormat, sizeof(kPcmSubFormat)) != 0)
+						return false;
+					formatTag = WAVE_FORMAT_PCM; // 规范化后按普通 PCM 播放/放大
+				}
+				wf.wFormatTag = formatTag;
 				wf.nChannels = rd16(payload + 2);
 				wf.nSamplesPerSec = rd32(payload + 4);
 				wf.nAvgBytesPerSec = rd32(payload + 8);
@@ -576,12 +616,12 @@ namespace
 				info.dataOffset = payload;
 				info.dataSize = chunkSize;
 				hasData = true;
-				break;
 			}
 
 			size_t next = payload + static_cast<size_t>(chunkSize) + (chunkSize & 1u);
 			if (next <= pos) break;
 			pos = next;
+			if (hasFmt && hasData) break;
 		}
 
 		if (!hasFmt || !hasData || info.dataSize == 0) return false;
@@ -954,6 +994,13 @@ namespace
 			}
 			};
 
+		std::unique_ptr<WaveOutBuffer> waveBuf;
+		auto releaseWaveBufSafely = [&]() {
+			if (!waveBuf) return;
+			CloseWaveOutSafely(waveBuf->hWaveOut, waveBuf->hdr.lpData ? &waveBuf->hdr : nullptr);
+			if (waveBuf->hWaveOut) AbandonWaveOutBuffer(std::move(waveBuf));
+		};
+
 		try
 		{
 			// 朗读线程自己初始化 COM，才能在后台调用 SAPI 合成而不占用 UI 线程。
@@ -983,10 +1030,14 @@ namespace
 			AmplifySpeechWav(wav, wi);
 			if (stopRequested()) { postStopped(); return 0; }
 
-			HWAVEOUT hWaveOut = nullptr;
+			waveBuf = std::make_unique<WaveOutBuffer>();
+			waveBuf->wav = std::move(wav);
+			HWAVEOUT& hWaveOut = waveBuf->hWaveOut;
+			WAVEHDR& hdr = waveBuf->hdr;
 			MMRESULT mmr = ::waveOutOpen(&hWaveOut, WAVE_MAPPER, &wi.wf, 0, 0, CALLBACK_NULL);
 			if (mmr != MMSYSERR_NOERROR)
 			{
+				waveBuf.reset(); // 设备未打开，缓冲区可以安全释放
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"朗读失败：打开音频输出设备失败（错误码 %u）。", mmr);
 				if (!stopRequested()) postError(buf);
@@ -994,14 +1045,14 @@ namespace
 				return 0;
 			}
 
-			WAVEHDR hdr = {};
-			hdr.lpData = reinterpret_cast<LPSTR>(wav.data() + wi.dataOffset);
+			hdr.lpData = reinterpret_cast<LPSTR>(waveBuf->wav.data() + wi.dataOffset);
 			hdr.dwBufferLength = wi.dataSize;
 
 			mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
 			if (mmr != MMSYSERR_NOERROR)
 			{
 				CloseWaveOutSafely(hWaveOut, nullptr);
+				if (hWaveOut) AbandonWaveOutBuffer(std::move(waveBuf));
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"朗读失败：准备播放缓冲区失败（错误码 %u）。", mmr);
 				if (!stopRequested()) postError(buf);
@@ -1013,6 +1064,7 @@ namespace
 			if (mmr != MMSYSERR_NOERROR)
 			{
 				CloseWaveOutSafely(hWaveOut, &hdr);
+				if (hWaveOut) AbandonWaveOutBuffer(std::move(waveBuf));
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"朗读失败：播放音频失败（错误码 %u）。", mmr);
 				if (!stopRequested()) postError(buf);
@@ -1041,7 +1093,9 @@ namespace
 			}
 
 			const MMRESULT closeMmr = CloseWaveOutSafely(hWaveOut, &hdr);
-			if (!stopped && closeMmr != MMSYSERR_NOERROR)
+			// 关闭失败时驱动仍可能引用 hdr/PCM：故意保留整块缓冲区到进程退出，绝不释放。
+			if (hWaveOut) AbandonWaveOutBuffer(std::move(waveBuf));
+			if (closeMmr != MMSYSERR_NOERROR)
 			{
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"朗读结束但释放音频设备失败（错误码 %u）。", closeMmr);
@@ -1056,6 +1110,7 @@ namespace
 		}
 		catch (const std::exception& e)
 		{
+			releaseWaveBufSafely();
 			try
 			{
 				if (stopRequested()) postStopped();
@@ -1065,6 +1120,7 @@ namespace
 		}
 		catch (...)
 		{
+			releaseWaveBufSafely();
 			if (stopRequested()) postStopped();
 			else postError(L"朗读失败：发生内部异常（内存不足或语音组件异常）。");
 		}
@@ -1098,6 +1154,18 @@ namespace
 			}
 			};
 
+		auto postStopped = [hwnd, generation]() {
+			if (hwnd)
+				::PostMessageW(hwnd, WM_APP_RECORD_PLAY_STOPPED, static_cast<WPARAM>(generation), 0);
+			};
+
+		std::unique_ptr<WaveOutBuffer> waveBuf;
+		auto releaseWaveBufSafely = [&]() {
+			if (!waveBuf) return;
+			CloseWaveOutSafely(waveBuf->hWaveOut, waveBuf->hdr.lpData ? &waveBuf->hdr : nullptr);
+			if (waveBuf->hWaveOut) AbandonWaveOutBuffer(std::move(waveBuf));
+		};
+
 		try
 		{
 			WavInfo wi;
@@ -1107,24 +1175,28 @@ namespace
 				return 0;
 			}
 
-			HWAVEOUT hWaveOut = nullptr;
+			waveBuf = std::make_unique<WaveOutBuffer>();
+			waveBuf->wav = std::move(wav);
+			HWAVEOUT& hWaveOut = waveBuf->hWaveOut;
+			WAVEHDR& hdr = waveBuf->hdr;
 			MMRESULT mmr = ::waveOutOpen(&hWaveOut, WAVE_MAPPER, &wi.wf, 0, 0, CALLBACK_NULL);
 			if (mmr != MMSYSERR_NOERROR)
 			{
+				waveBuf.reset();
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"打开音频输出设备失败（错误码 %u）。", mmr);
 				postError(buf);
 				return 0;
 			}
 
-			WAVEHDR hdr = {};
-			hdr.lpData = reinterpret_cast<LPSTR>(wav.data() + wi.dataOffset);
+			hdr.lpData = reinterpret_cast<LPSTR>(waveBuf->wav.data() + wi.dataOffset);
 			hdr.dwBufferLength = wi.dataSize;
 
 			mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
 			if (mmr != MMSYSERR_NOERROR)
 			{
 				CloseWaveOutSafely(hWaveOut, nullptr);
+				if (hWaveOut) AbandonWaveOutBuffer(std::move(waveBuf));
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"准备播放缓冲区失败（错误码 %u）。", mmr);
 				postError(buf);
@@ -1135,6 +1207,7 @@ namespace
 			if (mmr != MMSYSERR_NOERROR)
 			{
 				CloseWaveOutSafely(hWaveOut, &hdr);
+				if (hWaveOut) AbandonWaveOutBuffer(std::move(waveBuf));
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"播放录音失败（错误码 %u）。", mmr);
 				postError(buf);
@@ -1166,7 +1239,9 @@ namespace
 			}
 
 			const MMRESULT closeMmr = CloseWaveOutSafely(hWaveOut, &hdr);
-			if (!stopped && closeMmr != MMSYSERR_NOERROR)
+			// 关闭失败时驱动仍可能引用 hdr/PCM：故意保留整块缓冲区到进程退出，绝不释放。
+			if (hWaveOut) AbandonWaveOutBuffer(std::move(waveBuf));
+			if (closeMmr != MMSYSERR_NOERROR)
 			{
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"播放结束但释放音频设备失败（错误码 %u）。", closeMmr);
@@ -1174,13 +1249,21 @@ namespace
 				return 0;
 			}
 
-			if (!stopped)
+			if (stopped)
+			{
+				// 停止路径也必须发终态通知：StopRecordPlayback 5 秒等待超时后，
+				// 这条补偿消息能在旧线程真正退出时自动复位按钮和 g_playingRecording;
+				// 与朗读的 WM_APP_SPEECH_STOPPED 保持一致。
+				postStopped();
+			}
+			else
 			{
 				::PostMessageW(hwnd, WM_APP_RECORD_PLAY_DONE, static_cast<WPARAM>(generation), 0);
 			}
 		}
 		catch (...)
 		{
+			releaseWaveBufSafely();
 			postError(L"播放录音发生内部异常（内存不足或音频设备异常）。");
 		}
 		return 0;
@@ -1295,6 +1378,15 @@ namespace
 		SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"AI 教学点评将显示在这里。");
 	}
 
+	// 切换句子/课时/模式后，上一句的录音不再对应当前屏幕内容，必须清掉并禁用“播放录音”。
+	void ClearLastRecordingUi(HWND hwnd)
+	{
+		g_lastRecording.clear();
+		if (!hwnd) return;
+		SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
+		EnableWindow(GetDlgItem(hwnd, IDC_PLAY_RECORD_BUTTON), FALSE);
+	}
+
 	// 切课/切句/切模式前停止正在进行的朗读与录音播放，避免声音与屏幕内容不一致。
 	// 返回 false 表示音频线程超时未停，调用方应取消本次导航并恢复控件显示。
 	bool StopAudioBeforeNavigate(HWND hwnd)
@@ -1335,7 +1427,9 @@ namespace
 		g_currentLesson = GetSelectedLesson(hwnd);
 		g_sentenceIndex = 0;
 		ClearResultUi(hwnd);
+		ClearLastRecordingUi(hwnd);
 		ShowCurrentSentence(hwnd);
+		if (!g_processing && !g_recorder.IsRecording()) RefreshIdleActionButtons(hwnd);
 	}
 
 	void OnLessonChanged(HWND hwnd)
@@ -1348,7 +1442,9 @@ namespace
 		g_currentLesson = GetSelectedLesson(hwnd);
 		g_sentenceIndex = 0;
 		ClearResultUi(hwnd);
+		ClearLastRecordingUi(hwnd);
 		ShowCurrentSentence(hwnd);
+		if (!g_processing && !g_recorder.IsRecording()) RefreshIdleActionButtons(hwnd);
 	}
 
 	void Navigate(HWND hwnd, int delta)
@@ -1365,7 +1461,9 @@ namespace
 			g_sentenceIndex = (g_sentenceIndex + 1) % count;
 		}
 		ClearResultUi(hwnd);
+		ClearLastRecordingUi(hwnd);
 		ShowCurrentSentence(hwnd);
+		if (!g_processing && !g_recorder.IsRecording()) RefreshIdleActionButtons(hwnd);
 	}
 
 	void NavigateRandom(HWND hwnd)
@@ -1378,13 +1476,16 @@ namespace
 			next = (next + 1) % count;
 		g_sentenceIndex = next;
 		ClearResultUi(hwnd);
+		ClearLastRecordingUi(hwnd);
 		ShowCurrentSentence(hwnd);
+		if (!g_processing && !g_recorder.IsRecording()) RefreshIdleActionButtons(hwnd);
 	}
 
 	// ---- TTS ------------------------------------------------------------------
 
 	void OnPlayClicked(HWND hwnd)
 	{
+		(void)hwnd; // SpeakSentence 内部使用 g_mainHwnd
 		std::wstring sentence;
 		if (g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, sentence))
 		{
@@ -1880,6 +1981,25 @@ namespace
 		return g_lastRecording.size() > 44;
 	}
 
+	bool HasRecordableTarget()
+	{
+		if (g_freeMode) return true;
+		std::wstring sentence;
+		return g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, sentence) &&
+			sentence.find_first_not_of(L" \t\r\n") != std::wstring::npos;
+	}
+
+	void RefreshIdleActionButtons(HWND hwnd)
+	{
+		if (!hwnd) return;
+		EnableWindow(GetDlgItem(hwnd, IDC_RECORD_BUTTON), HasRecordableTarget() ? TRUE : FALSE);
+		EnableWindow(GetDlgItem(hwnd, IDC_PLAY_RECORD_BUTTON), HasPlayableRecording() ? TRUE : FALSE);
+		std::wstring sentence;
+		const bool hasSentence = g_books.GetSentence(g_currentBook, g_currentLesson, g_sentenceIndex, sentence) &&
+			sentence.find_first_not_of(L" \t\r\n") != std::wstring::npos;
+		EnableWindow(GetDlgItem(hwnd, IDC_PLAY_BUTTON), hasSentence ? TRUE : FALSE);
+	}
+
 	void SetAllMainControls(HWND hwnd, bool enabled)
 	{
 		static const int kControls[] = {
@@ -1894,12 +2014,12 @@ namespace
 		}
 	}
 
-	// 空闲状态：全部可操作，播放录音是否可用取决于是否已有有效录音。
+	// 空闲状态：全部可操作；无句子/无有效录音时禁用对应按钮，避免录完 15 秒才发现没有评测目标。
 	void SetIdleUi(HWND hwnd)
 	{
 		SetAllMainControls(hwnd, true);
 		SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"开始录音 (最长15秒)");
-		EnableWindow(GetDlgItem(hwnd, IDC_PLAY_RECORD_BUTTON), HasPlayableRecording() ? TRUE : FALSE);
+		RefreshIdleActionButtons(hwnd);
 		// 自由对话模式必须调用多模态大模型，不受“生成 AI 教学点评”开关控制，因此在该模式下禁用该复选框。
 		if (g_freeMode)
 		{
@@ -2041,6 +2161,12 @@ namespace
 				return;
 			}
 
+			if (!HasRecordableTarget())
+			{
+				SetStatus(hwnd, L"当前没有可评测的句子，请先选择包含句子的教材和课程。");
+				return;
+			}
+
 			// 开始新录音前，先停止朗读示范和旧录音播放，避免把扬声器声音录进去或声音叠加。
 			if (g_speaking || g_speechThread)
 			{
@@ -2122,8 +2248,16 @@ namespace
 
 		OnBookChanged(hwnd);
 		size_t loadedLessons = g_books.Lessons().size();
-		std::wstring ready = L"已加载 " + std::to_wstring(loadedLessons) +
-			L" 课。点击“开始录音”跟读，或勾选“自由对话”后自由口语练习。";
+		std::wstring ready;
+		if (loadedLessons == 0)
+		{
+			ready = L"未加载到教材。请检查 books 目录后重启；仍可在“设置”中配置密钥后使用朗读示范。";
+		}
+		else
+		{
+			ready = L"已加载 " + std::to_wstring(loadedLessons) +
+				L" 课。点击“开始录音”跟读，或勾选“自由对话”后自由口语练习。";
+		}
 		if (ConfigHasDecryptFailure())
 		{
 			ready += L"\n注意：部分密钥无法解密（配置可能来自其他 Windows 用户/电脑），请到“设置”重新填写；留空保存不会覆盖原密文。";
@@ -2200,7 +2334,7 @@ namespace
 	void DiscardPendingOwnedMessages(HWND hwnd)
 	{
 		MSG msg{};
-		while (::PeekMessageW(&msg, hwnd, WM_APP + 1, WM_APP + 10, PM_REMOVE))
+		while (::PeekMessageW(&msg, hwnd, WM_APP + 1, WM_APP + 11, PM_REMOVE))
 		{
 			switch (msg.message)
 			{
@@ -2222,7 +2356,7 @@ namespace
 				delete reinterpret_cast<SpeechErrorMsg*>(msg.lParam);
 				break;
 			default:
-				break; // SPEECH_DONE / RECORD_PLAY_DONE / SPEECH_STOPPED 无堆对象
+				break; // SPEECH_DONE / RECORD_PLAY_DONE / SPEECH_STOPPED / RECORD_PLAY_STOPPED 无堆对象
 			}
 		}
 	}
@@ -2353,7 +2487,9 @@ namespace
 				g_freeMode = (IsDlgButtonChecked(hwnd, IDC_MODE_CHECK) == BST_CHECKED);
 				// 切换模式时开启一段新的对话，避免沿用旧模式的上下文。
 				ClearResultUi(hwnd);
+				ClearLastRecordingUi(hwnd);
 				g_chatHistory.clear();
+				RefreshIdleActionButtons(hwnd);
 				EnableWindow(GetDlgItem(hwnd, IDC_LLM_FEEDBACK_CHECK), g_freeMode ? FALSE : TRUE);
 				if (g_freeMode)
 				{
@@ -2447,11 +2583,23 @@ namespace
 		}
 		case WM_APP_RECORD_PLAY_DONE:
 			if (!g_playingRecording || static_cast<unsigned>(wp) != g_playGeneration.load()) return TRUE;
-			// 播放自然结束：复位按钮和状态。
+			// 播放自然结束或停止请求恰好与自然结束同时发生：复位按钮和状态。
 			WaitAndReleaseHandle(g_playThread, 3000);
 			g_playingRecording = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
-			if (!g_playStopRequested) SetStatus(hwnd, L"录音播放完成。");
+			SetStatus(hwnd, g_playStopRequested ? L"已停止播放录音。" : L"录音播放完成。");
+			return TRUE;
+		case WM_APP_RECORD_PLAY_STOPPED:
+			// StopRecordPlayback 等待超时后线程真正退出时发出的补偿通知：即使状态栏/按钮还停在
+			// “停止播放”，也要自动复位，避免永久卡住或需要再点一次。
+			if (!g_playingRecording || static_cast<unsigned>(wp) != g_playGeneration.load()) return TRUE;
+			WaitAndReleaseHandle(g_playThread, 2000);
+			g_playingRecording = false;
+			SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
+			if (!g_processing && !g_recorder.IsRecording())
+			{
+				SetStatus(hwnd, L"已停止播放录音。");
+			}
 			return TRUE;
 		case WM_APP_RECORD_PLAY_ERROR: {
 			auto* s = reinterpret_cast<std::wstring*>(lp);
@@ -2610,7 +2758,7 @@ namespace
 		return s.substr(b, e - b);
 	}
 
-	void SaveSettings(HWND hwnd)
+	bool SaveSettings(HWND hwnd)
 	{
 		// 先在局部副本上收集并保存，全部完成后再一次性提交到全局状态；
 		// 避免读取控件/保存配置途中抛异常时把全局配置改到一半、用户点取消也无法回滚。
@@ -2687,18 +2835,18 @@ namespace
 			{
 				MessageBoxW(hwnd, L"设置已保存到 exe 同级目录 SpeakCraft.ini", L"提示", MB_OK);
 			}
+			return true;
 		}
-		else
-		{
-			// 保存失败时不提交内存配置，避免界面显示新值但重启后又回到旧配置。
-			MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限、磁盘写入失败，或密钥加密失败（加密失败时不会降级为明文写入）。\n本次设置未应用，进程内仍使用原配置；可能仅有部分字段写入配置文件，请检查配置文件与写入权限。",
-				L"提示", MB_ICONWARNING);
-		}
-		EndDialog(hwnd, 0);
+
+		// 保存失败时不提交内存配置，也不关闭设置窗口，保留用户刚输入的内容以便重试。
+		MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限、配置文件正被占用、磁盘写入失败，或密钥加密失败（加密失败时不会降级为明文写入）。\n本次设置未应用，正式配置文件保持原样；请关闭占用程序或检查写入权限后重试。",
+			L"提示", MB_ICONWARNING);
+		return false;
 	}
 
 	INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	{
+		(void)lp;
 		switch (msg)
 		{
 		case WM_INITDIALOG: {
@@ -2749,7 +2897,7 @@ namespace
 			{
 				try
 				{
-					SaveSettings(hwnd);
+					if (SaveSettings(hwnd)) EndDialog(hwnd, 0);
 				}
 				catch (...)
 				{

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,9 @@ private:
     // 线程只持有 SharedState 的引用，不再访问 WasapiRecorder 对象本身；
     // 即使极端情况下析构走了 TerminateThread 兜底，也不会出现线程访问已析构 this 的释放后使用。
     std::shared_ptr<SharedState> m_state;
-    // 仅用于 m_state 尚未创建成功时的初始化错误，避免共享状态分配失败后 LastError 为空。
-    std::wstring m_initError;
+    // 记录最近一次 Start() 的失败原因。Start 在“正在录音/上一次线程仍收尾”时不能写入
+    // 活动线程共享的 SharedState::error，否则会污染那次有效录音；该字段同时保证
+    // 这些提前失败分支的 LastError() 不会是空字符串或上一次的旧错误。
+    mutable std::mutex m_startErrorMutex;
+    std::wstring m_startError;
 };

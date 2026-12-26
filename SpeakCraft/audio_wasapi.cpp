@@ -86,11 +86,21 @@ WasapiRecorder::~WasapiRecorder() {
 }
 
 bool WasapiRecorder::Start(int maxSeconds) {
-    m_initError.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_startErrorMutex);
+        m_startError.clear();
+    }
+    auto failStart = [this](const wchar_t* msg) -> bool {
+        try {
+            std::lock_guard<std::mutex> lock(m_startErrorMutex);
+            m_startError = msg ? msg : L"";
+        } catch (...) {}
+        return false;
+    };
     if (IsRecording()) {
         // 正在录音的 error 属于活动采集线程；这里只拒绝本次启动，不能写入共享状态，
         // 否则该线程成功结束时又不会清空 error，会把有效 WAV 误判为失败。
-        return false;
+        return failStart(L"正在录音中，不能重复开始录音。");
     }
     if (maxSeconds <= 0) maxSeconds = 15;
     if (maxSeconds > 15) maxSeconds = 15; // 单句录音时长限制：最大 15 秒
@@ -100,7 +110,7 @@ bool WasapiRecorder::Start(int maxSeconds) {
         DWORD wait = ::WaitForSingleObject(m_thread, 1000);
         if (wait != WAIT_OBJECT_0) {
             // 上一次线程仍持有同一 SharedState，同样不能写入它的 error。
-            return false;
+            return failStart(L"上一次录音仍在收尾，请稍候重试。");
         }
         ::CloseHandle(m_thread);
         m_thread = nullptr;
@@ -110,8 +120,7 @@ bool WasapiRecorder::Start(int maxSeconds) {
         try {
             m_state = std::make_shared<SharedState>();
         } catch (...) {
-            try { m_initError = L"录音初始化失败（内存不足）"; } catch (...) {}
-            return false;
+            return failStart(L"录音初始化失败（内存不足）。");
         }
     }
 
@@ -127,7 +136,7 @@ bool WasapiRecorder::Start(int maxSeconds) {
         m_state->stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!m_state->stopEvent) {
             SetError(*m_state, L"创建录音停止事件失败");
-            return false;
+            return failStart(L"创建录音停止事件失败。");
         }
     }
     ::ResetEvent(m_state->stopEvent);
@@ -137,7 +146,7 @@ bool WasapiRecorder::Start(int maxSeconds) {
         ctx = new WasapiRecorder::ThreadContext{ m_state };
     } catch (...) {
         SetError(*m_state, L"创建录音线程上下文失败（内存不足）");
-        return false;
+        return failStart(L"创建录音线程上下文失败（内存不足）。");
     }
 
     ::InterlockedExchange(&m_state->recording, 1);
@@ -146,7 +155,7 @@ bool WasapiRecorder::Start(int maxSeconds) {
         delete ctx;
         ::InterlockedExchange(&m_state->recording, 0);
         SetError(*m_state, L"创建录音线程失败");
-        return false;
+        return failStart(L"创建录音线程失败。");
     }
     return true;
 }
@@ -178,7 +187,11 @@ std::vector<uint8_t> WasapiRecorder::WavData() const {
 }
 
 std::wstring WasapiRecorder::LastError() const {
-    if (!m_state) return m_initError;
+    {
+        std::lock_guard<std::mutex> lock(m_startErrorMutex);
+        if (!m_startError.empty()) return m_startError;
+    }
+    if (!m_state) return L"";
     std::lock_guard<std::mutex> lock(m_state->mutex);
     return m_state->error;
 }

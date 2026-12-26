@@ -62,6 +62,7 @@ private:
 
 std::string WideToUtf8Local(const std::wstring& s) {
  if (s.empty()) return {};
+ if (s.size() > static_cast<size_t>(INT_MAX)) return {};
  int len = ::WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
  if (len <= 0) return {};
  std::string out(static_cast<size_t>(len), '\0');
@@ -71,6 +72,7 @@ std::string WideToUtf8Local(const std::wstring& s) {
 
 std::wstring Utf8ToWideLocal(const std::string& s) {
  if (s.empty()) return L"";
+ if (s.size() > static_cast<size_t>(INT_MAX)) return L"";
  int len = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
  if (len <= 0) return L"";
  std::wstring out(static_cast<size_t>(len), L'\0');
@@ -230,16 +232,22 @@ bool ReadQuotaCount(const wchar_t* key, int& out) {
  return true;
 }
 
-void FlushIniCache(const std::wstring& path) {
- // best-effort 刷新 profile 缓存，减少多实例之间读取到旧配额计数的窗口。
+bool FlushIniCache(const std::wstring& path) {
+ if (path.empty()) return false;
+ // 刷新 profile 缓存，减少多实例之间读取到旧配额计数的窗口。
+ // 注意：对显式文件路径调用 WritePrivateProfileString(NULL,NULL,NULL,path) 常返回 FALSE/ERROR_FILE_NOT_FOUND
+ // （Profile API 认为该路径没有缓存），因此不能只凭该返回值判失败；写入本身已由上面的
+ // WritePrivateProfileString(section,key,value,path) 返回 TRUE 确认。这里额外确认文件确实存在且不是目录。
  ::WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+ const DWORD attrs = ::GetFileAttributesW(path.c_str());
+ return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 bool SetIniStringToPath(const std::wstring& path, const wchar_t* section, const wchar_t* key,
  const std::wstring& value, bool flush) {
  if (path.empty()) return false;
  if (::WritePrivateProfileStringW(section, key, Trim(value).c_str(), path.c_str()) == FALSE) return false;
- if (flush) FlushIniCache(path);
+ if (flush && !FlushIniCache(path)) return false;
  return true;
 }
 
@@ -249,7 +257,7 @@ bool SetIniIntToPath(const std::wstring& path, const wchar_t* section, const wch
  wchar_t buf[32] = {};
  _snwprintf_s(buf, _TRUNCATE, L"%d", value);
  if (::WritePrivateProfileStringW(section, key, buf, path.c_str()) == FALSE) return false;
- if (flush) FlushIniCache(path);
+ if (flush && !FlushIniCache(path)) return false;
  return true;
 }
 
@@ -413,47 +421,45 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
 
  auto writeAllTo = [&](const std::wstring& targetPath, bool flush,
   bool& clearSecretId, bool& clearSecretKey, bool& clearLlmKey) -> bool {
-  bool ok = true;
   clearSecretId = false;
   clearSecretKey = false;
   clearLlmKey = false;
-  auto writeString = [&ok, &targetPath, flush](const wchar_t* section, const wchar_t* key, const std::wstring& value) {
-   const bool r = SetIniStringToPath(targetPath, section, key, value, flush);
-   if (!r) ok = false;
-   return r;
+  auto writeString = [&targetPath, flush](const wchar_t* section, const wchar_t* key, const std::wstring& value) {
+   return SetIniStringToPath(targetPath, section, key, value, flush);
   };
-  auto writeInt = [&ok, &targetPath, flush](const wchar_t* section, const wchar_t* key, int value) {
-   const bool r = SetIniIntToPath(targetPath, section, key, value, flush);
-   if (!r) ok = false;
-   return r;
+  auto writeInt = [&targetPath, flush](const wchar_t* section, const wchar_t* key, int value) {
+   return SetIniIntToPath(targetPath, section, key, value, flush);
   };
   auto writeSecret = [&writeString](const wchar_t* section, const wchar_t* key,
-   const std::wstring& stored, bool skip, bool& clearFlag) {
-   if (skip) return; // 解密失败且用户留空：保留旧密文，本次不算写失败
-   if (writeString(section, key, stored)) clearFlag = true;
+   const std::wstring& stored, bool skip, bool& clearFlag) -> bool {
+   if (skip) return true; // 解密失败且用户留空：保留旧密文，本次不算写失败
+   if (!writeString(section, key, stored)) return false;
+   clearFlag = true;
+   return true;
   };
 
-  writeString(L"eval", L"provider", eval.provider);
-  writeSecret(L"eval", L"secret_id", storedSecretId, skipSecretId, clearSecretId);
-  writeSecret(L"eval", L"secret_key", storedSecretKey, skipSecretKey, clearSecretKey);
-  writeString(L"eval", L"endpoint", eval.endpoint);
-  writeString(L"eval", L"app_id", eval.appId);
-  writeString(L"eval", L"version", eval.version);
-  writeString(L"eval", L"region", eval.region);
-  writeInt(L"eval", L"timeout_ms", eval.timeoutMs);
-  writeInt(L"eval", L"server_engine_type", eval.serverEngineType);
-  writeInt(L"eval", L"eval_mode", eval.evalMode);
+  // 遇到首个失败立即停止，不再继续写后续字段。
+  if (!writeString(L"eval", L"provider", eval.provider)) return false;
+  if (!writeSecret(L"eval", L"secret_id", storedSecretId, skipSecretId, clearSecretId)) return false;
+  if (!writeSecret(L"eval", L"secret_key", storedSecretKey, skipSecretKey, clearSecretKey)) return false;
+  if (!writeString(L"eval", L"endpoint", eval.endpoint)) return false;
+  if (!writeString(L"eval", L"app_id", eval.appId)) return false;
+  if (!writeString(L"eval", L"version", eval.version)) return false;
+  if (!writeString(L"eval", L"region", eval.region)) return false;
+  if (!writeInt(L"eval", L"timeout_ms", eval.timeoutMs)) return false;
+  if (!writeInt(L"eval", L"server_engine_type", eval.serverEngineType)) return false;
+  if (!writeInt(L"eval", L"eval_mode", eval.evalMode)) return false;
 
-  writeSecret(L"llm", L"api_key", storedLlmKey, skipLlmKey, clearLlmKey);
-  writeString(L"llm", L"endpoint", llm.endpoint);
-  writeString(L"llm", L"model", llm.model);
-  writeString(L"llm", L"model_type", llm.modelType);
-  writeInt(L"llm", L"timeout_ms", llm.timeoutMs);
-  writeInt(L"llm", L"enable_feedback", llm.feedbackEnabled ? 1 : 0);
+  if (!writeSecret(L"llm", L"api_key", storedLlmKey, skipLlmKey, clearLlmKey)) return false;
+  if (!writeString(L"llm", L"endpoint", llm.endpoint)) return false;
+  if (!writeString(L"llm", L"model", llm.model)) return false;
+  if (!writeString(L"llm", L"model_type", llm.modelType)) return false;
+  if (!writeInt(L"llm", L"timeout_ms", llm.timeoutMs)) return false;
+  if (!writeInt(L"llm", L"enable_feedback", llm.feedbackEnabled ? 1 : 0)) return false;
 
-  writeInt(L"limits", L"daily_eval_limit", limits.dailyEvalLimit);
-  writeInt(L"limits", L"daily_llm_limit", limits.dailyLlmLimit);
-  return ok;
+  if (!writeInt(L"limits", L"daily_eval_limit", limits.dailyEvalLimit)) return false;
+  if (!writeInt(L"limits", L"daily_llm_limit", limits.dailyLlmLimit)) return false;
+  return true;
  };
 
  bool clearSecretId = false;
@@ -464,12 +470,13 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
   ::DeleteFileW(tempPath.c_str());
   return false; // 临时副本写入失败不能回退到直接改正式 INI，否则原子保存保证失效
  }
- bool moved = false;
- if (tempWritten) {
-  FlushIniCache(tempPath);
-  moved = ::MoveFileExW(tempPath.c_str(), iniPath.c_str(),
-   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+ // 替换前先确认临时副本的 profile 缓存已成功刷盘，避免把尚未落盘的文件移过去。
+ if (!FlushIniCache(tempPath)) {
+  ::DeleteFileW(tempPath.c_str());
+  return false;
  }
+ const bool moved = ::MoveFileExW(tempPath.c_str(), iniPath.c_str(),
+  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
  if (moved) {
   FlushIniCache(iniPath);
   // 只有正式文件替换成功后才清除“解密失败”标记，避免保存失败却让界面误以为密钥已恢复。
@@ -479,13 +486,11 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
   return true;
  }
 
+ // 原子替换失败（例如正式 INI 正被其它程序以不共享删除方式打开）时，不再回退为逐字段直接写正式文件：
+ // 逐字段写入一旦中途失败会留下新旧字段混合的 INI，破坏配置一致性。这里直接清理临时副本并报告保存失败，
+ // 正式 INI 保持原样；用户关闭占用程序后重试即可。
  ::DeleteFileW(tempPath.c_str());
- // 原子替换可能因正式 INI 正被其它程序打开（未共享删除）而失败；此时回退为直接写入，保持兼容性。
- if (!writeAllTo(iniPath, true, clearSecretId, clearSecretKey, clearLlmKey)) return false;
- if (clearSecretId) g_decryptFailedSecretId = false;
- if (clearSecretKey) g_decryptFailedSecretKey = false;
- if (clearLlmKey) g_decryptFailedLlmKey = false;
- return true;
+ return false;
 }
 
 QuotaStatus TryConsumeEval(int dailyLimit) {
