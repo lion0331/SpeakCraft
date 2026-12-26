@@ -238,17 +238,33 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
 
+ // 严格按调用方配置的超时执行（设置页可分别配置评测/大模型超时），异常小值兜底为 30 秒。
+ const DWORD effectiveTimeout = timeoutMs >= 1000 ? timeoutMs : 30000;
+ // 整个 HttpPost 调用（含全部重试）共用一个总截止时间：连接、发送、等响应、逐块读取、重试退避
+ // 全部计入同一份超时预算，保证用户实际等待的总时长不超过配置值。
+ // 只靠 WinHttpSetTimeouts 的分项超时不够：服务端慢慢吐字节时每次读取都会重新等满超时；
+ // 每次重试若各自重新计时，最坏会拖到约 3 倍配置值。
+ const ULONGLONG totalDeadline = ::GetTickCount64() + static_cast<ULONGLONG>(effectiveTimeout);
+ auto remainingMs = [&]() -> DWORD {
+  const ULONGLONG now = ::GetTickCount64();
+  if (now >= totalDeadline) return 0;
+  const ULONGLONG rem = totalDeadline - now;
+  const DWORD capped = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : static_cast<DWORD>(rem);
+  return capped == 0 ? 1u : capped;
+ };
+ // 是否还有足够预算再做一次重试：退避 sleep 之后至少给这次尝试留 1 秒，否则不再重试。
+ auto shouldRetry = [&](int attempt, DWORD err) -> bool {
+  if (attempt >= 3 || !IsRetryableFailure(err)) return false;
+  const ULONGLONG backoff = 600ull * static_cast<ULONGLONG>(attempt);
+  return static_cast<ULONGLONG>(remainingMs()) > backoff + 1000ull;
+ };
+
  // 仅在“请求确定尚未发出”的网络层失败上重试；请求发出后的任何失败不重试，
  // 避免大模型请求已被服务端处理并计费、客户端又重复提交。
- std::wstring lastError;
  for (int attempt = 1; attempt <= 3; ++attempt) {
  result = HttpResponse{};
  try {
  result.url = RedactUrlForDisplay(url);
-
- // 严格按调用方配置的超时执行（设置页可分别配置评测/大模型超时），异常小值兜底为 30 秒。
- DWORD effectiveTimeout = timeoutMs >= 1000 ? timeoutMs : 30000;
- DWORD receiveTimeout = effectiveTimeout;
  HINTERNET hSession = ::WinHttpOpen(L"SpeakCraft/1.0",
  WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
  WINHTTP_NO_PROXY_NAME,
@@ -258,13 +274,21 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hSession) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpOpen 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsRetryableFailure(err)) { lastError = result.error; ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err) && shouldRetry(attempt, err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
  // 在 session 上也设置超时，WinHttpConnect 的 DNS/连接阶段才会遵守传入的超时。
- if (!::WinHttpSetTimeouts(hSession, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout)) {
-  result.error = L"设置网络会话超时失败, 错误码 " + std::to_wstring(::GetLastError());
-  return result;
+ {
+  const DWORD sessionBudget = remainingMs();
+  if (sessionBudget == 0) {
+   result.error = L"发送请求超时（已超过 " + std::to_wstring(effectiveTimeout / 1000) + L" 秒总超时）";
+   return result;
+  }
+  if (!::WinHttpSetTimeouts(hSession, static_cast<int>(sessionBudget), static_cast<int>(sessionBudget),
+   static_cast<int>(sessionBudget), static_cast<int>(sessionBudget))) {
+   result.error = L"设置网络会话超时失败, 错误码 " + std::to_wstring(::GetLastError());
+   return result;
+  }
  }
 
  // WinHTTP 要求 IPv6 字面量在 WinHttpConnect 中带方括号；ParseUrl 内部保存不带括号的 host。
@@ -278,7 +302,7 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hConnect) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpConnect 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsRetryableFailure(err)) { lastError = result.error; ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err) && shouldRetry(attempt, err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
@@ -294,15 +318,38 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hRequest) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpOpenRequest 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsRetryableFailure(err)) { lastError = result.error; ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err) && shouldRetry(attempt, err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
  // 请求/接收超时严格按调用方传入的配置执行；解析、连接、发送也使用同一超时。
- if (!::WinHttpSetTimeouts(hRequest, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout)) {
-  result.error = L"设置请求超时失败, 错误码 " + std::to_wstring(::GetLastError());
-  return result;
+ {
+  const DWORD requestBudget = remainingMs();
+  if (requestBudget == 0) {
+   result.error = L"发送请求超时（已超过 " + std::to_wstring(effectiveTimeout / 1000) + L" 秒总超时）";
+   return result;
+  }
+  if (!::WinHttpSetTimeouts(hRequest, static_cast<int>(requestBudget), static_cast<int>(requestBudget),
+   static_cast<int>(requestBudget), static_cast<int>(requestBudget))) {
+   result.error = L"设置请求超时失败, 错误码 " + std::to_wstring(::GetLastError());
+   return result;
+  }
  }
+ // 每次阻塞调用前把请求超时收紧到总截止时间的剩余预算；返回 false 表示总超时已到（result.error 已填好）。
+ auto tightenRequestTimeout = [&](const wchar_t* stage) -> bool {
+  const DWORD rem = remainingMs();
+  if (rem == 0) {
+   result.error = std::wstring(stage) + L"超时（已超过 " +
+    std::to_wstring(effectiveTimeout / 1000) + L" 秒总超时）";
+   return false;
+  }
+  if (!::WinHttpSetTimeouts(hRequest,
+   static_cast<int>(rem), static_cast<int>(rem), static_cast<int>(rem), static_cast<int>(rem))) {
+   result.error = L"收紧请求超时失败, 错误码 " + std::to_wstring(::GetLastError());
+   return false;
+  }
+  return true;
+ };
 
  // 禁止自动跟随重定向：请求携带 Authorization Bearer，POST 重定向还可能变成 GET 或泄露密钥。
  {
@@ -345,6 +392,11 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
  if (requestAttempted) *requestAttempted = true;
+ if (!tightenRequestTimeout(L"发送请求")) {
+  // 总超时在发送前就已耗尽：请求没有发出，保持 requestMayHaveBeenBilled=false 以便退还额度。
+  if (requestAttempted) *requestAttempted = false;
+  return result;
+ }
  BOOL sent = ::WinHttpSendRequest(hRequest,
  WINHTTP_NO_ADDITIONAL_HEADERS,
  0,
@@ -356,13 +408,14 @@ HttpResponse HttpPost(const std::wstring& url,
  DWORD err = ::GetLastError();
  result.error = L"WinHttpSendRequest 失败, 错误码 " + std::to_wstring(err);
  // 连接阶段失败可重试；明确属于预发送的失败才可视为未计费，其余发送阶段错误（超时/连接中断等）请求可能已到达服务端，按可能计费处理。
- if (attempt < 3 && IsRetryableFailure(err)) { lastError = result.error; ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err) && shouldRetry(attempt, err)) { ::Sleep(600 * attempt); continue; }
  result.requestMayHaveBeenBilled = !IsPreSendFailure(err);
  return result;
  }
  // 请求已经发出：之后失败服务端可能已经处理并计费，不再重试也不退还本地额度。
  // 必须在任何可能抛异常的后续操作之前设置，保证异常路径也保留计费标记。
  result.requestMayHaveBeenBilled = true;
+ if (!tightenRequestTimeout(L"等待响应")) return result;
 
  BOOL received = ::WinHttpReceiveResponse(hRequest, nullptr);
  if (!received) {
@@ -404,6 +457,11 @@ HttpResponse HttpPost(const std::wstring& url,
  bool readOk = true;
  DWORD available = 0;
  do {
+ // 每次等待/读取前都按总截止时间收紧超时，防止服务端分块慢速返回把总耗时拖过配置的超时值。
+ if (!tightenRequestTimeout(L"读取响应")) {
+  readOk = false;
+  break;
+ }
  available = 0;
  if (!::WinHttpQueryDataAvailable(hRequest, &available)) {
  result.error = L"WinHttpQueryDataAvailable 失败, 错误码 " + std::to_wstring(::GetLastError());
@@ -422,6 +480,10 @@ HttpResponse HttpPost(const std::wstring& url,
  const DWORD toRead = available > remaining
   ? static_cast<DWORD>(remaining)
   : available;
+ if (!tightenRequestTimeout(L"读取响应")) {
+  readOk = false;
+  break;
+ }
  try {
   std::vector<char> chunk(toRead);
   DWORD read = 0;
@@ -464,7 +526,7 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
  }
-
- result.error = lastError.empty() ? L"网络请求失败" : lastError;
+ // 正常情况下循环内每条路径都会 return；这里是防御性兜底，实际不可达。
+ if (result.error.empty()) result.error = L"网络请求失败";
  return result;
 }

@@ -6,8 +6,10 @@
 #include <mmreg.h>
 #include <winhttp.h>
 #include <bcrypt.h>
+#include <process.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cctype>
 #include <chrono>
@@ -19,6 +21,7 @@
 #include <cwctype>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <new>
 #include <random>
 #include <sstream>
@@ -456,7 +459,7 @@ namespace
    const std::string t = s.substr(b, e - b);
    // 只接受可选正负号加纯数字，不接受十六进制、正号前后空格或空串。
    size_t p = 0;
-   if (t[p] == L'+' || t[p] == L'-') ++p;
+   if (t[p] == '+' || t[p] == '-') ++p;
    if (p >= t.size()) return def;
    for (; p < t.size(); ++p)
    {
@@ -1176,12 +1179,14 @@ struct WinHttpHandleGuard
   }
  };
 
- EvalResult SoeWebSocketEvaluate(const std::wstring& host,
-                                 const std::wstring& pathAndQuery,
-                                 const std::vector<uint8_t>& audio,
-                                 DWORD timeoutMs,
-                                 INTERNET_PORT port,
-                                 bool& mayHaveBeenBilledOut)
+ // 同步执行一次完整的 SOE WebSocket 评测会话。只由 SoeWebSocketEvaluate 启动的工作线程调用：
+ // 阻塞的 WinHttpWebSocketReceive 无法被外部安全打断，硬超时由外层等待逻辑放弃等待来保证。
+ EvalResult SoeWebSocketEvaluateImpl(const std::wstring& host,
+                                     const std::wstring& pathAndQuery,
+                                     const std::vector<uint8_t>& audio,
+                                     DWORD timeoutMs,
+                                     INTERNET_PORT port,
+                                     std::atomic<bool>& mayHaveBeenBilledOut)
  {
   EvalResult res;
   mayHaveBeenBilledOut = false;
@@ -1205,21 +1210,16 @@ struct WinHttpHandleGuard
    const DWORD capped = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : static_cast<DWORD>(rem);
    return capped == 0 ? 1u : capped;
   };
+  // 每次阻塞接收前检查总截止时间。注意：实测 WinHTTP 不会把 WinHttpSetTimeouts 的接收超时
+  // 应用到升级后的阻塞 WinHttpWebSocketReceive（WebSocket 句柄也不支持 WINHTTP_OPTION_RECEIVE_TIMEOUT），
+  // 因此这里只能约束“两次接收之间”的耗时；单次接收卡死的硬超时由外层 SoeWebSocketEvaluate
+  // 的工作线程等待机制兜底。
   auto applyRemainingTimeout = [&]() -> bool {
    const DWORD rem = remainingRecvTimeoutMs();
    if (rem == 0)
    {
     webSocketGuard.sendClose = false; // 已到总截止时间，清理时不再等待关闭握手
     if (res.error.empty()) res.error = L"评测超时，已到总截止时间";
-    return false;
-   }
-   // 每次接收前按总截止时间收紧超时，避免慢分片/中间帧把总耗时拖到超出配置值。
-   // WebSocket 升级后 hRequest 已不是普通 HTTP 请求句柄，不再对它调用 WinHttpSetTimeouts；
-   // session 级接收超时继续约束后续接收，且不会因为升级后的请求句柄不支持下述设置而误报失败。
-   if (!::WinHttpSetTimeouts(hSession, rem, rem, rem, rem))
-   {
-    webSocketGuard.sendClose = false;
-    res.error = L"收紧网络超时失败，错误码 " + std::to_wstring(::GetLastError());
     return false;
    }
    return true;
@@ -1338,6 +1338,9 @@ struct WinHttpHandleGuard
    res.error = L"WinHttpWebSocketCompleteUpgrade 失败，错误码 " + std::to_wstring(::GetLastError());
    goto cleanup;
   }
+  // 升级成功后原请求句柄即失效（文档要求不再使用），立即关闭，不再拖到 cleanup。
+  ::WinHttpCloseHandle(hRequest);
+  hRequest = nullptr;
   // 失败/异常清理路径会由句柄守卫发送关闭帧并等待对端响应；
   // 收紧 WebSocket 关闭超时，避免默认约 10 秒的等待拖慢错误返回、超出评测总超时。
   // 若系统不支持设置该选项，则清理时不再主动发送关闭帧，避免回退到默认长等待。
@@ -1626,6 +1629,154 @@ cleanup:
   return res;
  }
 
+ struct SoeIoContext
+ {
+  std::wstring host;
+  std::wstring pathAndQuery;
+  std::vector<uint8_t> audio;
+  DWORD timeoutMs = 0;
+  INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
+  std::atomic<bool> billed{ false };
+  EvalResult result;
+  HANDLE doneEvent = nullptr;
+  ~SoeIoContext()
+  {
+   if (doneEvent) ::CloseHandle(doneEvent);
+  }
+ };
+
+ unsigned __stdcall SoeIoWorker(void* param)
+ {
+  std::unique_ptr<std::shared_ptr<SoeIoContext>> holder(
+   static_cast<std::shared_ptr<SoeIoContext>*>(param));
+  std::shared_ptr<SoeIoContext> ctx = *holder;
+  holder.reset();
+  try
+  {
+   ctx->result = SoeWebSocketEvaluateImpl(ctx->host, ctx->pathAndQuery, ctx->audio,
+                                          ctx->timeoutMs, ctx->port, ctx->billed);
+  }
+  catch (const std::exception& e)
+  {
+   try
+   {
+    ctx->result = EvalResult{};
+    // 异常路径同样要保留“可能已计费”标记：音频一旦发出，即使解析/收尾阶段异常也不能退款。
+    ctx->result.mayHaveBeenBilled = ctx->billed.load();
+    ctx->result.error = L"评测过程发生异常，请重试。";
+    const char* what = e.what();
+    if (what && *what) ctx->result.error += L"（" + Utf8ToWide(what) + L"）";
+   }
+   catch (...) {}
+  }
+  catch (...)
+  {
+   try
+   {
+    ctx->result = EvalResult{};
+    ctx->result.mayHaveBeenBilled = ctx->billed.load();
+    ctx->result.error = L"评测过程发生未知异常，请重试。";
+   }
+   catch (...) {}
+  }
+  if (ctx->doneEvent) ::SetEvent(ctx->doneEvent);
+  return 0;
+ }
+
+ // 硬超时兜底：WinHttpWebSocketReceive 是阻塞调用，实测不受 WinHttpSetTimeouts 约束，
+  // 因此把整段 WebSocket 会话放到工作线程执行，调用线程只按总超时等待完成事件。
+  // 超时后放弃等待并立即返回错误，工作线程及其上下文（shared_ptr）在后台自然结束并释放；
+  // 调用方可以马上恢复界面/关闭程序，不会再被无响应的服务端永久卡住。
+ EvalResult SoeWebSocketEvaluate(const std::wstring& host,
+                                 const std::wstring& pathAndQuery,
+                                 const std::vector<uint8_t>& audio,
+                                 DWORD timeoutMs,
+                                 INTERNET_PORT port,
+                                 std::atomic<bool>& mayHaveBeenBilledOut)
+ {
+  EvalResult res;
+  mayHaveBeenBilledOut = false;
+  const DWORD waitMs = timeoutMs > 0 ? timeoutMs : 60000;
+  // 工作线程共享的上下文：正常/超时/异常三条路径都要能从它读回 billed 标记。
+  std::shared_ptr<SoeIoContext> ctx;
+  // 提到 try 外：拷贝结果（res = ctx->result）抛异常时也要能关闭已创建的线程句柄，避免泄漏。
+  HANDLE hThread = nullptr;
+  try
+  {
+   ctx = std::make_shared<SoeIoContext>();
+   ctx->host = host;
+   ctx->pathAndQuery = pathAndQuery;
+   ctx->audio = audio;
+   ctx->timeoutMs = waitMs;
+   ctx->port = port;
+   ctx->doneEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+   if (!ctx->doneEvent)
+   {
+    res.error = L"创建评测同步事件失败，错误码 " + std::to_wstring(::GetLastError());
+    return res;
+   }
+   std::shared_ptr<SoeIoContext>* holder = nullptr;
+   try
+   {
+    holder = new std::shared_ptr<SoeIoContext>(ctx);
+   }
+   catch (...)
+   {
+    res.error = L"评测线程参数分配失败（内存不足）";
+    return res;
+   }
+   hThread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, SoeIoWorker, holder, 0, nullptr));
+   if (!hThread)
+   {
+    delete holder;
+    res.error = L"创建评测工作线程失败，错误码 " + std::to_wstring(::GetLastError());
+    return res;
+   }
+   const DWORD w = ::WaitForSingleObject(ctx->doneEvent, waitMs);
+   if (w == WAIT_OBJECT_0)
+   {
+    res = ctx->result; // 工作线程在 SetEvent 之前已写完结果；共享所有权保证此处上下文仍存活
+    mayHaveBeenBilledOut = ctx->billed.load();
+    // 兜底：无论结果从哪条路径产出，只要音频实际发出过（billed=true）就保留“可能已计费”标记。
+    if (mayHaveBeenBilledOut.load()) res.mayHaveBeenBilled = true;
+    ::WaitForSingleObject(hThread, 1000); // 工作线程随后立即退出；即使超时也不影响已取得的结果
+    ::CloseHandle(hThread);
+    hThread = nullptr;
+    return res;
+   }
+   // 超时：给工作线程一个极短的收尾窗口，尽量捕获它在“刚要发送音频”时置位的 billed，
+   // 然后再读取原子标记；不等待线程本身结束，随后关闭句柄即分离。
+   // 工作线程持有 ctx 的 shared_ptr，结束后自行释放；billed 是原子量，读取不会产生数据竞争。
+   if (!ctx->billed.load())
+    ::WaitForSingleObject(ctx->doneEvent, 100);
+   const unsigned long long secs = (static_cast<unsigned long long>(waitMs) + 999ull) / 1000ull;
+   res.error = L"评测超时（已超过 " + std::to_wstring(secs) + L" 秒总时长），已停止等待服务端响应";
+   const bool billedAtTimeout = ctx->billed.load();
+   mayHaveBeenBilledOut = billedAtTimeout;
+   res.mayHaveBeenBilled = billedAtTimeout;
+   ::CloseHandle(hThread); // 不等待线程结束：关闭句柄即分离，线程结束后系统自动回收
+   hThread = nullptr;
+   return res;
+  }
+  catch (...)
+  {
+   // 构造上下文或等待阶段抛异常（如拷贝结果时内存不足）：若上下文已创建，仍按其 billed 标记决定是否可退款。
+   if (hThread)
+   {
+    ::CloseHandle(hThread);
+    hThread = nullptr;
+   }
+   if (ctx)
+   {
+    try { mayHaveBeenBilledOut = ctx->billed.load(); } catch (...) {}
+   }
+   res = EvalResult{};
+   res.mayHaveBeenBilled = mayHaveBeenBilledOut.load();
+   res.error = L"评测过程发生内存或内部异常，请重试。";
+   return res;
+  }
+ }
+
 // 统计参考文本中的英文词数（按空白分词，忽略纯标点 token），
 // 用于自动选择 SOE 句子模式（≤30 词）或段落模式（≤120 词）。
 size_t CountEnglishWords(const std::wstring& text)
@@ -1695,7 +1846,7 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  DWORD timeout = cfg.timeoutMs > 0 ? static_cast<DWORD>(cfg.timeoutMs) : 60000;
  if (timeout < 10000) timeout = 10000;
  std::string pathAndQuery;
- bool billed = false;
+ std::atomic<bool> billed{ false };
 
  try
  {

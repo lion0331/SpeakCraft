@@ -276,6 +276,16 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
     return !m_lessons.empty();
 }
 
+void BookManager::AppendLoadWarnings(const std::vector<std::wstring>& extra) {
+    for (const auto& w : extra) {
+        try {
+            m_loadWarnings.push_back(w);
+        } catch (...) {
+            break;
+        }
+    }
+}
+
 std::vector<int> BookManager::BookNumbers() const {
     std::vector<int> nums;
     nums.reserve(16);

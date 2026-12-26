@@ -412,6 +412,8 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
 }
 
 bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limits) {
+ // 每次保存都重新记录本次的只读属性恢复结果，避免沿用上一次保存的旧标志。
+ g_readonlyRestoreFailed = false;
  // 第一步：先把所有需要加密的密钥完成加密，再进行任何 INI 写入。
  // 这样 DPAPI 加密失败时不会出现前面字段已写入、后面密钥没保存的半成品配置。
  const bool skipSecretId = g_decryptFailedSecretId && eval.secretId.empty();
@@ -531,7 +533,11 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
    if (::SetFileAttributesW(iniPath.c_str(), targetAttrs & ~FILE_ATTRIBUTE_READONLY)) {
     clearedReadonlyForReplace = true;
     moved = replaceTarget();
-    if (!moved) ::SetFileAttributesW(iniPath.c_str(), targetAttrs);
+    if (!moved && !::SetFileAttributesW(iniPath.c_str(), targetAttrs)) {
+     // 保存失败且只读属性没能恢复：必须记录下来，由设置界面明确提醒用户检查文件属性，
+     // 不能像以前那样忽略返回值，让用户以为失败保存完全没有动过正式文件。
+     g_readonlyRestoreFailed = true;
+    }
    }
   }
  }

@@ -77,6 +77,9 @@ namespace
 	bool g_freeMode = false;
 	bool g_processing = false;
 	bool g_speaking = false;
+	// 状态栏当前文字是否仍由“朗读示范”流程设置（朗读自然结束后只有此时才把状态改成完成提示，
+	// 避免把刚显示出来的评测结论/加载提示冲掉）。
+	bool g_speechOwnsStatus = false;
 	bool g_playingRecording = false;
 	bool g_playStopRequested = false;
 	std::atomic<unsigned> g_playGeneration{ 0 }; // 每次录音播放递增，用于丢弃上一轮线程的陈旧消息
@@ -160,6 +163,8 @@ namespace
 		double flu = 0.0;
 		double comp = 0.0;
 		std::wstring wordsText;
+		// 是否真的还会生成 AI 教学点评（点评开关打开且大模型已配置），用于决定评分阶段的状态文案。
+		bool waitingFeedback = false;
 	};
 
 	struct ChatFlowResult
@@ -342,11 +347,13 @@ namespace
 
 	void SetStatus(HWND hwnd, const wchar_t* text)
 	{
+		g_speechOwnsStatus = false;
 		SetDlgItemTextW(hwnd, IDC_STATUS_STATIC, text ? text : L"");
 	}
 
 	void SetStatus(HWND hwnd, const std::wstring& text)
 	{
+		g_speechOwnsStatus = false;
 		SetDlgItemTextW(hwnd, IDC_STATUS_STATIC, text.c_str());
 	}
 
@@ -438,6 +445,7 @@ namespace
 		if (g_speechStopEvent) ::SetEvent(g_speechStopEvent);
 		if (!WaitAndReleaseHandle(g_speechThread, kAudioStopWaitMs)) return false;
 		g_speaking = false;
+		g_speechOwnsStatus = false;
 		if (resetButton && hwnd)
 		{
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
@@ -531,6 +539,7 @@ namespace
 		{
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"停止朗读");
 			SetStatus(hwnd, L"正在准备朗读示范…（再次点击可停止）");
+			g_speechOwnsStatus = true; // 后续只有朗读自然结束才把这条状态改成完成提示
 		}
 	}
 
@@ -1843,6 +1852,14 @@ namespace
 			score->flu = er.fluency;
 			score->comp = er.completeness;
 			score->wordsText = BuildWordsText(er);
+			// 只有点评开关打开、大模型已配置且今日额度仍可用时才真的会进入点评阶段；
+			// 额度已满或本地用量统计不可读（TryConsumeLlm 必然失败）时不再先显示“正在等待 AI 教学点评…”。
+			score->waitingFeedback = false;
+			if (p->llm.feedbackEnabled && !p->llm.apiKey.empty() && !p->llm.model.empty())
+			{
+				const int llmUsed = GetLlmUsedToday();
+				score->waitingFeedback = llmUsed >= 0 && llmUsed < p->limits.dailyLlmLimit;
+			}
 			if (::PostMessageW(p->hwnd, WM_APP_EVAL_SCORE, 0, reinterpret_cast<LPARAM>(score.get())))
 				score.release();
 		}
@@ -2297,7 +2314,7 @@ namespace
 		if (!g_books.LoadWarnings().empty())
 		{
 			const auto& warnings = g_books.LoadWarnings();
-			ready += L"\n注意：有 " + std::to_wstring(warnings.size()) + L" 个教材文件未加载（" +
+			ready += L"\n注意：教材加载有 " + std::to_wstring(warnings.size()) + L" 条警告（" +
 				warnings.front() + (warnings.size() > 1 ? L" 等" : L"") + L"），请检查 books 中的 JSON。";
 		}
 		if (ConfigHasDecryptFailure())
@@ -2331,7 +2348,9 @@ namespace
 		_snwprintf_s(buf, _TRUNCATE, L"完整度：%.1f", r.comp);
 		SetDlgItemTextW(hwnd, IDC_COMPLETION_STATIC, buf);
 		SetDlgItemTextW(hwnd, IDC_WORDS_STATIC, r.wordsText.c_str());
-		SetStatus(hwnd, L"评分已生成，正在等待 AI 教学点评…");
+		// 评测已成功并扣除了本地额度，先刷新用量显示，不等大模型点评返回。
+		UpdateUsage(hwnd);
+		SetStatus(hwnd, r.waitingFeedback ? L"评分已生成，正在等待 AI 教学点评…" : L"评分已生成。");
 	}
 
 	void HandleEvalFeedback(HWND hwnd, const std::wstring& feedback, bool generated)
@@ -2554,11 +2573,21 @@ namespace
 					// 与设置对话框保持一致：保存失败不提交内存配置，并把复选框恢复原状。
 					CheckDlgButton(hwnd, IDC_LLM_FEEDBACK_CHECK,
 						g_llm.feedbackEnabled ? BST_CHECKED : BST_UNCHECKED);
-					SetStatus(hwnd, L"设置写入失败：exe 所在目录可能没有写权限或配置文件正被占用，本次更改未生效。");
+					std::wstring failMsg = L"设置写入失败：exe 所在目录可能没有写权限或配置文件正被占用，本次更改未生效。";
+					if (ConfigReadonlyRestoreFailed())
+					{
+						failMsg += L"\n注意：保存重试期间曾临时取消 SpeakCraft.ini 的只读属性，但保存失败后恢复只读属性也失败了，请手动检查该文件的属性。";
+					}
+					SetStatus(hwnd, failMsg);
 				}
 				else
 				{
 					g_llm.feedbackEnabled = wantEnabled;
+					if (ConfigReadonlyRestoreFailed())
+					{
+						// 设置已写入但只读属性恢复失败：必须明确告知，避免用户以为文件属性没有变化。
+						MessageBoxW(hwnd, L"设置已保存，但恢复 SpeakCraft.ini 的只读属性失败，请手动检查该文件的属性。", L"提示", MB_ICONWARNING);
+					}
 					if (g_llm.feedbackEnabled)
 					{
 						SetStatus(hwnd, L"已开启 AI 教学点评：评测后自动生成点评。");
@@ -2587,7 +2616,8 @@ namespace
 			auto* s = reinterpret_cast<std::wstring*>(lp);
 			if (s)
 			{
-				SetDlgItemTextW(hwnd, IDC_STATUS_STATIC, s->c_str());
+				// 统一走 SetStatus：与其它状态更新一样清掉 g_speechOwnsStatus，保持状态归属语义一致。
+				SetStatus(hwnd, *s);
 				delete s;
 			}
 			return TRUE;
@@ -2598,6 +2628,7 @@ namespace
 			if (!g_speaking || static_cast<unsigned>(wp) != g_speechGeneration.load()) return TRUE;
 			WaitAndReleaseHandle(g_speechThread, kThreadRecycleWaitMs);
 			g_speaking = false;
+			g_speechOwnsStatus = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
 			if (!g_processing && !g_recorder.IsRecording())
 			{
@@ -2610,8 +2641,12 @@ namespace
 			if (!g_speaking || static_cast<unsigned>(wp) != g_speechGeneration.load()) return TRUE;
 			WaitAndReleaseHandle(g_speechThread, kThreadRecycleWaitMs);
 			g_speaking = false;
+			// 只有当状态栏仍是“正在准备朗读示范…”时，才在自然结束后把它改成完成提示；
+			// 若朗读期间状态栏已被评测/对话等其它流程更新，则保留那些更重要的文字。
+			const bool ownsStatus = g_speechOwnsStatus;
+			g_speechOwnsStatus = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
-			if (!g_processing && !g_recorder.IsRecording())
+			if (ownsStatus && !g_processing && !g_recorder.IsRecording())
 			{
 				SetStatus(hwnd, L"完成。点击“朗读示范”可听标准发音。");
 			}
@@ -2627,6 +2662,7 @@ namespace
 			}
 			WaitAndReleaseHandle(g_speechThread, kThreadRecycleWaitMs);
 			g_speaking = false;
+			g_speechOwnsStatus = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
 			SetStatus(hwnd, m ? m->text : L"朗读失败：无法显示详细错误。");
 			delete m;
@@ -2702,6 +2738,7 @@ namespace
 				catch (...)
 				{
 					SetStatus(hwnd, L"评分显示时发生内部异常。");
+					UpdateUsage(hwnd);
 				}
 				delete r;
 			}
@@ -2730,6 +2767,7 @@ namespace
 				delete s;
 				SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"AI 点评显示失败：内存不足，请稍后重试。");
 				SetStatus(hwnd, L"评测完成，但点评显示失败。");
+				UpdateUsage(hwnd);
 			}
 			EndProcessing(hwnd);
 			return TRUE;
@@ -2755,6 +2793,7 @@ namespace
 				delete r;
 				SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, L"自由对话结果显示失败：内存不足，请稍后重试。");
 				SetStatus(hwnd, L"自由对话完成，但结果显示失败。");
+				UpdateUsage(hwnd);
 			}
 			EndProcessing(hwnd);
 			return TRUE;
@@ -2916,8 +2955,12 @@ namespace
 		}
 
 		// 保存失败时不提交内存配置，也不关闭设置窗口，保留用户刚输入的内容以便重试。
-		MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限、配置文件正被占用、磁盘写入失败，或密钥加密失败（加密失败时不会降级为明文写入）。\n本次设置未应用，正式配置文件保持原样；请关闭占用程序或检查写入权限后重试。",
-			L"提示", MB_ICONWARNING);
+		std::wstring failMsg = L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限、配置文件正被占用、磁盘写入失败，或密钥加密失败（加密失败时不会降级为明文写入）。\n本次设置未应用，正式配置文件保持原样；请关闭占用程序或检查写入权限后重试。";
+		if (ConfigReadonlyRestoreFailed())
+		{
+			failMsg += L"\n注意：保存重试期间曾临时取消 SpeakCraft.ini 的只读属性，但保存失败后恢复只读属性也失败了，请手动检查该文件的属性。";
+		}
+		MessageBoxW(hwnd, failMsg.c_str(), L"提示", MB_ICONWARNING);
 		return false;
 	}
 
@@ -2941,12 +2984,18 @@ namespace
 			HWND cb = GetDlgItem(hwnd, IDC_LLM_MODELTYPE_COMBO);
 			const wchar_t* labels[] = { L"auto (自动检测)", L"text (纯文本)", L"multimodal (多模态)" };
 			const wchar_t* values[] = { L"auto", L"text", L"multimodal" };
+			// 手工编辑的 INI 可能出现大小写或首尾空白（如 "Text"），回显时按运行期同样的规则归一化。
+			std::wstring currentType = TrimWide(g_llm.modelType);
+			for (auto& ch : currentType)
+			{
+				if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+			}
 			int sel = 0;
 			for (int i = 0; i < 3; ++i)
 			{
 				LRESULT itemIdx = SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)labels[i]);
 				SendMessageW(cb, CB_SETITEMDATA, itemIdx, (LPARAM)values[i]);
-				if (g_llm.modelType == values[i]) sel = i;
+				if (currentType == values[i]) sel = i;
 			}
 			SendMessageW(cb, CB_SETCURSEL, sel, 0);
 
@@ -3102,15 +3151,24 @@ namespace
 		{
 			std::wstring foundDir;
 			std::vector<std::wstring> candidates = BuildBookCandidates();
+			// LoadFromDirectory 每次开头都会清空警告；下一次尝试前先把上一轮留下的警告暂存下来，
+			// 循环结束后统一并回 g_books，避免跨候选目录回退时早期目录里的损坏文件提示丢失。
+			std::vector<std::wstring> earlierWarnings;
 
 			for (const auto& dir : candidates)
 			{
 				if (!DirHasJson(dir)) continue;
+				const auto& previousWarnings = g_books.LoadWarnings();
+				earlierWarnings.insert(earlierWarnings.end(), previousWarnings.begin(), previousWarnings.end());
 				if (g_books.LoadFromDirectory(dir))
 				{
 					foundDir = dir;
 					break;
 				}
+			}
+			if (!earlierWarnings.empty())
+			{
+				g_books.AppendLoadWarnings(earlierWarnings);
 			}
 			return foundDir;
 		}

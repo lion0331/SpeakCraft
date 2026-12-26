@@ -17,6 +17,8 @@ public:
     const std::vector<Lesson>& Lessons() const { return m_lessons; }
     // 加载过程中被跳过的文件/原因，供界面提示，避免教材损坏时静默缺失。
     const std::vector<std::wstring>& LoadWarnings() const { return m_loadWarnings; }
+    // 把先前候选目录尝试加载时产生的警告追加进来（跨目录回退时避免前面目录的损坏提示被清空）。
+    void AppendLoadWarnings(const std::vector<std::wstring>& extra);
 
     std::vector<int> BookNumbers() const;
     std::vector<int> LessonNumbersForBook(int book) const;
