@@ -1626,6 +1626,35 @@ cleanup:
   return res;
  }
 
+// 统计参考文本中的英文词数（按空白分词，忽略纯标点 token），
+// 用于自动选择 SOE 句子模式（≤30 词）或段落模式（≤120 词）。
+size_t CountEnglishWords(const std::wstring& text)
+{
+ auto isWordChar = [](wchar_t c) {
+  return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') ||
+         (c >= L'A' && c <= L'Z') || (c >= 0x4E00 && c <= 0x9FFF);
+ };
+ size_t count = 0;
+ bool inToken = false;
+ bool tokenHasWord = false;
+ for (wchar_t c : text)
+ {
+  if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == 0x3000)
+  {
+   if (inToken && tokenHasWord) ++count;
+   inToken = false;
+   tokenHasWord = false;
+  }
+  else
+  {
+   inToken = true;
+   if (isWordChar(c)) tokenHasWord = true;
+  }
+ }
+ if (inToken && tokenHasWord) ++count;
+ return count;
+}
+
 // 上传前做一次轻量但完整的 WAV 容器校验：主流程虽已用 ParseWavData 验证过录音，
 // 但 EvaluateSpeech 是公共入口，不能把任意字节流当 WAV 发给服务端。
 bool IsValidPcmWavForEval(const std::vector<uint8_t>& wav)
@@ -1733,6 +1762,21 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
    return res;
   }
 
+  // 句子模式最多 30 个英文单词；超长句自动切段落模式（最多 120 词）。
+  // 超过 120 词在本地直接拦截，避免发出注定返回 4104 的请求。
+  int effectiveEvalMode = cfg.evalMode;
+  if (cfg.evalMode == 1)
+  {
+   const size_t wordCount = CountEnglishWords(refText);
+   if (wordCount > 120)
+   {
+    res.error = L"当前句子约 " + std::to_wstring(wordCount) +
+     L" 个英文单词，超过腾讯智聆段落模式 120 词上限，请拆分为较短句子后再评测。";
+    return res;
+   }
+   if (wordCount > 30) effectiveEvalMode = 2; // 31~120 词自动使用段落模式
+  }
+
   std::string refTextU8 = WideToUtf8(refText);
   std::string voiceId = GenerateUuid();
   uint64_t ts = static_cast<uint64_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
@@ -1746,7 +1790,7 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
   params["server_engine_type"] = ServerEngineTypeToString(cfg.serverEngineType);
   params["voice_id"] = voiceId;
   params["voice_format"] = "1"; // 1:wav
-  params["eval_mode"] = std::to_string(cfg.evalMode);
+  params["eval_mode"] = std::to_string(effectiveEvalMode);
   params["score_coeff"] = FormatScoreCoeff(1.0);
   params["rec_mode"] = "1"; // 录音模式：一次性发送完整音频
   params["sentence_info_enabled"] = "1"; // 同步返回评测中间/最终结果
