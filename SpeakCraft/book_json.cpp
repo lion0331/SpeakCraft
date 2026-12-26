@@ -14,11 +14,15 @@ namespace {
 
 // 读取文本文件并自动去除 UTF-8 BOM；若为 UTF-16(LE/BE) 自动转换为 UTF-8。
 std::string ReadAllText(const std::wstring& path) {
+    constexpr std::streamoff kMaxBookFileBytes = 8 * 1024 * 1024;
     std::ifstream file(path, std::ios::binary);
     if (!file) return "";
-    std::ostringstream ss;
-    ss << file.rdbuf();
-    std::string bytes = ss.str();
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    if (size < 0 || size > kMaxBookFileBytes) return "";
+    file.seekg(0, std::ios::beg);
+    std::string bytes(static_cast<size_t>(size), '\0');
+    if (size > 0 && !file.read(bytes.data(), static_cast<std::streamsize>(size))) return "";
     if (bytes.size() < 2) return bytes;
 
     // UTF-8 BOM: EF BB BF
@@ -61,12 +65,10 @@ bool ParseLessonFile(const std::string& text, std::vector<Lesson>& out) {
     nlohmann::json root = nlohmann::json::parse(text);
 
     const nlohmann::json* arr = nullptr;
-    nlohmann::json lessonsArray;
     if (root.is_array()) {
         arr = &root;
     } else if (root.is_object() && root.contains("lessons") && root["lessons"].is_array()) {
-        lessonsArray = root["lessons"];
-        arr = &lessonsArray;
+        arr = &root["lessons"];
     }
     if (!arr) return false;
 
@@ -129,7 +131,7 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
         // 先解析到临时数组，整份文件成功后一次性合并，避免异常时把半份教材留在内存里。
         std::vector<Lesson> parsed;
         try {
-            ParseLessonFile(text, parsed);
+            if (!ParseLessonFile(text, parsed)) continue;
         } catch (...) {
             continue; // 忽略损坏的教材文件，继续加载其他文件
         }

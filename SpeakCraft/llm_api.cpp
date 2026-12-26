@@ -100,6 +100,19 @@ bool ContainsAny(const std::wstring& lowerModel, const std::vector<std::wstring>
  return false;
 }
 
+// 短关键字需要按模型名分隔符边界匹配，避免普通单词中偶然出现 "vl" 被误判为多模态。
+bool ContainsModelToken(const std::wstring& lowerModel, const std::wstring& token) {
+ size_t pos = 0;
+ while ((pos = lowerModel.find(token, pos)) != std::wstring::npos) {
+  const bool leftOk = pos == 0 || !std::iswalnum(lowerModel[pos - 1]);
+  const size_t end = pos + token.size();
+  const bool rightOk = end >= lowerModel.size() || !std::iswalnum(lowerModel[end]);
+  if (leftOk && rightOk) return true;
+  pos = end;
+ }
+ return false;
+}
+
 std::wstring ExtractContent(const nlohmann::json& root) {
  const nlohmann::json& choices = root["choices"];
  if (!choices.is_array() || choices.size() == 0) return L"";
@@ -144,45 +157,55 @@ std::wstring HttpErrorText(const std::wstring& prefix, const HttpResponse& http)
 
 // 解析 OpenAI 兼容响应；成功返回 true 并写入 content，否则写入 error。
 bool ParseCompletionResponse(const HttpResponse& http, const std::wstring& label, LlmResult& result) {
+ result.success = false;
  result.mayHaveBeenBilled = http.requestMayHaveBeenBilled;
+ try {
  if (!http.ok) {
- result.error = label + L"网络请求失败: " + http.error;
- if (!http.url.empty()) result.error += L"\n请求地址: " + http.url;
- return false;
+  result.error = label + L"网络请求失败: " + http.error;
+  if (!http.url.empty()) result.error += L"\n请求地址: " + http.url;
+  return false;
  }
  if (http.status != 200) {
- result.error = HttpErrorText(label + L"接口", http);
- return false;
+  result.error = HttpErrorText(label + L"接口", http);
+  return false;
  }
-
- try {
  nlohmann::json root = nlohmann::json::parse(http.body);
  // 某些兼容接口会在成功响应中带 "error": null，只有非空 error 才是真错误。
  if (root.contains("error") && !root["error"].is_null()) {
- const nlohmann::json& e = root["error"];
- std::string msg = "unknown error";
- if (e.is_object()) {
-  const std::string m = e.value<std::string>("message", "");
-  if (!m.empty()) msg = m;
- } else if (e.is_string()) {
-  const std::string m = e.get<std::string>();
-  if (!m.empty()) msg = m;
- }
- result.error = label + L"接口错误: " + nlohmann::utf8_to_wide(msg);
- return false;
+  const nlohmann::json& e = root["error"];
+  std::string msg = "unknown error";
+  if (e.is_object()) {
+   const std::string m = e.value<std::string>("message", "");
+   if (!m.empty()) msg = m;
+  } else if (e.is_string()) {
+   const std::string m = e.get<std::string>();
+   if (!m.empty()) msg = m;
+  }
+  result.error = label + L"接口错误: " + nlohmann::utf8_to_wide(msg);
+  return false;
  }
  result.content = ExtractContent(root);
  result.success = !result.content.empty();
  if (!result.success) result.error = label + L"返回内容为空";
  return result.success;
  } catch (const std::exception& ex) {
- result.error = label + L"响应解析失败: " + nlohmann::utf8_to_wide(ex.what());
- if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
- return false;
+  result.success = false;
+  try {
+   result.error = label + L"响应解析失败: " + nlohmann::utf8_to_wide(ex.what());
+   if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
+  } catch (...) {
+   try { result.error = label + L"响应解析失败（内存不足或内部异常）"; } catch (...) {}
+  }
+  return false;
  } catch (...) {
- result.error = label + L"响应解析失败: 未知异常";
- if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
- return false;
+  result.success = false;
+  try {
+   result.error = label + L"响应解析失败: 未知异常";
+   if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
+  } catch (...) {
+   try { result.error = label + L"响应解析失败（内存不足或内部异常）"; } catch (...) {}
+  }
+  return false;
  }
 }
 
@@ -196,7 +219,8 @@ LlmModelKind DetectModelKind(const LlmConfig& cfg) {
  std::wstring m = ToLower(cfg.model);
  // 多模态模型常见关键字（补充了 llava / minicpm-o / audio 等常见命名）。
  if (ContainsAny(m, {L"omni", L"audio", L"vision", L"realtime", L"4o", L"4v", L"gemini",
- L"pixtral", L"vl", L"llava", L"minicpm-o", L"internvl", L"step-audio", L"qvq", L"molmo", L"video"})) {
+ L"pixtral", L"llava", L"minicpm-o", L"internvl", L"step-audio", L"qvq", L"molmo", L"video"}) ||
+ ContainsModelToken(m, L"vl")) {
  return LlmModelKind::Multimodal;
  }
  return LlmModelKind::Text;

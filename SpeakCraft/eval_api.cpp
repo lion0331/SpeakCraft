@@ -242,8 +242,9 @@ namespace
   return buf;
  }
 
- std::wstring WsHostFromEndpoint(const std::wstring& endpoint)
+ std::wstring WsHostFromEndpoint(const std::wstring& endpoint, INTERNET_PORT* outPort = nullptr)
  {
+  if (outPort) *outPort = INTERNET_DEFAULT_HTTPS_PORT;
   std::wstring ep = endpoint;
   if (ep.empty()) ep = L"soe.cloud.tencent.com";
  
@@ -259,22 +260,62 @@ namespace
   size_t slash = ep.find_first_of(L"/?#");
   if (slash != std::wstring::npos) ep = ep.substr(0, slash);
 
-  size_t colon = ep.find(L':');
-  if (colon != std::wstring::npos) ep = ep.substr(0, colon);
+  std::wstring hostPort = ep;
+  INTERNET_PORT parsedPort = INTERNET_DEFAULT_HTTPS_PORT;
+  auto parsePort = [&parsedPort](const std::wstring& s) {
+   if (s.empty()) return;
+   wchar_t* end = nullptr;
+   errno = 0;
+   const unsigned long v = std::wcstoul(s.c_str(), &end, 10);
+   if (errno == 0 && end && *end == L'\0' && v > 0 && v <= 65535)
+    parsedPort = static_cast<INTERNET_PORT>(v);
+  };
+  std::wstring host;
+  if (!hostPort.empty() && hostPort.front() == L'[')
+  {
+   const size_t close = hostPort.find(L']');
+   if (close != std::wstring::npos)
+   {
+    host = hostPort.substr(1, close - 1);
+    if (close + 1 < hostPort.size() && hostPort[close + 1] == L':')
+     parsePort(hostPort.substr(close + 2));
+   }
+   else
+   {
+    host = hostPort;
+   }
+  }
+  else
+  {
+   const size_t colon = hostPort.rfind(L':');
+   if (colon != std::wstring::npos)
+   {
+    host = hostPort.substr(0, colon);
+    parsePort(hostPort.substr(colon + 1));
+   }
+   else
+   {
+    host = hostPort;
+   }
+  }
+  if (outPort) *outPort = parsedPort;
 
   // 主机名不区分大小写，统一转小写，保证签名原文与实际连接主机一致。
-  for (auto& ch : ep)
+  for (auto& ch : host)
   {
    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
   }
 
-  if (ep.empty()) return L"soe.cloud.tencent.com";
+  if (host.empty()) return L"soe.cloud.tencent.com";
 
   // 历史版本曾使用 REST API 域名；新版智聆口语评测只支持 WebSocket 域名。
-  if (ep == L"soe.tencentcloudapi.com" || ep == L"soe.api.qcloud.com")
+  if (host == L"soe.tencentcloudapi.com" || host == L"soe.api.qcloud.com")
+  {
+   if (outPort) *outPort = INTERNET_DEFAULT_HTTPS_PORT;
    return L"soe.cloud.tencent.com";
+  }
 
-  return ep;
+  return host;
  }
 
  double ClampRange(double v, double lo, double hi)
@@ -301,7 +342,8 @@ namespace
   if (v.is_number())
   {
    const double d = v.get<double>();
-   if (!std::isfinite(d) || d < static_cast<double>(INT_MIN) || d > static_cast<double>(INT_MAX))
+   if (!std::isfinite(d) || std::floor(d) != d ||
+       d < static_cast<double>(INT_MIN) || d > static_cast<double>(INT_MAX))
     return def;
    return static_cast<int>(d);
   }
@@ -717,6 +759,7 @@ namespace
 
    state.okSeen = true;
 
+   bool parsedResultThisFrame = false;
    if (j.contains("result") && !j["result"].is_null())
    {
     if (j["result"].is_object())
@@ -726,6 +769,7 @@ namespace
      state.lastResultRaw = text;
      state.hasResult = true;
      state.resultParseError = false;
+     parsedResultThisFrame = true;
     }
     else if (j["result"].is_string())
     {
@@ -780,6 +824,7 @@ namespace
        state.lastResultRaw = normalized;
        state.hasResult = true;
        state.resultParseError = false;
+       parsedResultThisFrame = true;
       }
      }
     }
@@ -796,7 +841,20 @@ namespace
     }
    }
 
-   if (finalFlag == 1) state.finalSeen = true;
+   if (finalFlag == 1)
+   {
+    state.finalSeen = true;
+    // 最终帧必须自己携带有效的 result，不能沿用此前中间帧的旧结果：
+    // 否则 final=1 的空帧、缺 result 或 result=null/"" 会被误判为最终成功。
+    if (!parsedResultThisFrame)
+    {
+     state.hasResult = false;
+     state.lastResult = nlohmann::json();
+     state.lastResultRaw.clear();
+     state.resultParseError = true;
+     if (state.error.empty()) state.error = L"评测最终帧未返回有效评测结果";
+    }
+   }
   }
   catch (...)
   {
@@ -867,6 +925,7 @@ namespace
                                  const std::wstring& pathAndQuery,
                                  const std::vector<uint8_t>& audio,
                                  DWORD timeoutMs,
+                                 INTERNET_PORT port,
                                  bool& mayHaveBeenBilledOut)
  {
   EvalResult res;
@@ -902,7 +961,8 @@ namespace
    goto cleanup;
   }
 
-  hConnect = ::WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+  hConnect = ::WinHttpConnect(hSession, host.c_str(),
+                               port != 0 ? port : INTERNET_DEFAULT_HTTPS_PORT, 0);
   if (!hConnect)
   {
    res.error = L"WinHttpConnect 失败，错误码 " + std::to_wstring(::GetLastError());
@@ -1257,7 +1317,8 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  params["sentence_info_enabled"] = "1"; // 同步返回评测中间/最终结果
  if (!refTextU8.empty()) params["ref_text"] = refTextU8;
 
- std::wstring hostW = WsHostFromEndpoint(cfg.endpoint);
+ INTERNET_PORT evalPort = INTERNET_DEFAULT_HTTPS_PORT;
+ std::wstring hostW = WsHostFromEndpoint(cfg.endpoint, &evalPort);
  std::string host = WideToUtf8(hostW);
  const std::string path = "/soe/api";
 
@@ -1291,7 +1352,7 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  bool billed = false;
  try
  {
-  res = SoeWebSocketEvaluate(hostW, Utf8ToWide(pathAndQuery), wavData, timeout, billed);
+  res = SoeWebSocketEvaluate(hostW, Utf8ToWide(pathAndQuery), wavData, timeout, evalPort, billed);
  }
  catch (const std::exception& e)
  {

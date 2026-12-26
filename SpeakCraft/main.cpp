@@ -955,82 +955,97 @@ namespace
 		delete p;
 
 		auto postError = [hwnd](const wchar_t* msg) {
-			PostMessageW(hwnd, WM_APP_RECORD_PLAY_ERROR, 0,
-				reinterpret_cast<LPARAM>(new std::wstring(msg)));
+			try
+			{
+				auto* s = new std::wstring(msg);
+				if (!::PostMessageW(hwnd, WM_APP_RECORD_PLAY_ERROR, 0, reinterpret_cast<LPARAM>(s)))
+					delete s;
+			}
+			catch (...)
+			{
+				// 后台线程分配失败不能终止进程；界面可由用户再次点击“播放录音”恢复。
+			}
 			};
 
-		WavInfo wi;
-		if (wav.size() <= 44 || !ParseWavData(wav, wi))
+		try
 		{
-			postError(L"录音数据无效，无法播放。");
-			return 0;
-		}
-
-		HWAVEOUT hWaveOut = nullptr;
-		MMRESULT mmr = ::waveOutOpen(&hWaveOut, WAVE_MAPPER, &wi.wf, 0, 0, CALLBACK_NULL);
-		if (mmr != MMSYSERR_NOERROR)
-		{
-			wchar_t buf[96] = {};
-			_snwprintf_s(buf, _TRUNCATE, L"打开音频输出设备失败（错误码 %u）。", mmr);
-			postError(buf);
-			return 0;
-		}
-
-		WAVEHDR hdr = {};
-		hdr.lpData = reinterpret_cast<LPSTR>(wav.data() + wi.dataOffset);
-		hdr.dwBufferLength = wi.dataSize;
-
-		mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
-		if (mmr != MMSYSERR_NOERROR)
-		{
-			::waveOutClose(hWaveOut);
-			wchar_t buf[96] = {};
-			_snwprintf_s(buf, _TRUNCATE, L"准备播放缓冲区失败（错误码 %u）。", mmr);
-			postError(buf);
-			return 0;
-		}
-
-		mmr = ::waveOutWrite(hWaveOut, &hdr, sizeof(hdr));
-		if (mmr != MMSYSERR_NOERROR)
-		{
-			::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
-			::waveOutClose(hWaveOut);
-			wchar_t buf[96] = {};
-			_snwprintf_s(buf, _TRUNCATE, L"播放录音失败（错误码 %u）。", mmr);
-			postError(buf);
-			return 0;
-		}
-
-		// 轮询 WHDR_DONE，同时检查停止事件。dwFlags 由音频驱动线程写入，用原子读取避免数据竞争。
-		bool stopped = false;
-		for (;;)
-		{
-			if (stopEvent)
+			WavInfo wi;
+			if (wav.size() <= 44 || !ParseWavData(wav, wi))
 			{
-				if (::WaitForSingleObject(stopEvent, 20) == WAIT_OBJECT_0)
+				postError(L"录音数据无效，无法播放。");
+				return 0;
+			}
+
+			HWAVEOUT hWaveOut = nullptr;
+			MMRESULT mmr = ::waveOutOpen(&hWaveOut, WAVE_MAPPER, &wi.wf, 0, 0, CALLBACK_NULL);
+			if (mmr != MMSYSERR_NOERROR)
+			{
+				wchar_t buf[96] = {};
+				_snwprintf_s(buf, _TRUNCATE, L"打开音频输出设备失败（错误码 %u）。", mmr);
+				postError(buf);
+				return 0;
+			}
+
+			WAVEHDR hdr = {};
+			hdr.lpData = reinterpret_cast<LPSTR>(wav.data() + wi.dataOffset);
+			hdr.dwBufferLength = wi.dataSize;
+
+			mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
+			if (mmr != MMSYSERR_NOERROR)
+			{
+				::waveOutClose(hWaveOut);
+				wchar_t buf[96] = {};
+				_snwprintf_s(buf, _TRUNCATE, L"准备播放缓冲区失败（错误码 %u）。", mmr);
+				postError(buf);
+				return 0;
+			}
+
+			mmr = ::waveOutWrite(hWaveOut, &hdr, sizeof(hdr));
+			if (mmr != MMSYSERR_NOERROR)
+			{
+				::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
+				::waveOutClose(hWaveOut);
+				wchar_t buf[96] = {};
+				_snwprintf_s(buf, _TRUNCATE, L"播放录音失败（错误码 %u）。", mmr);
+				postError(buf);
+				return 0;
+			}
+
+			// 轮询 WHDR_DONE，同时检查停止事件。dwFlags 由音频驱动线程写入，用原子读取避免数据竞争。
+			bool stopped = false;
+			for (;;)
+			{
+				if (stopEvent)
 				{
-					stopped = true;
-					::waveOutReset(hWaveOut); // 立即归还缓冲区并停止播放
+					if (::WaitForSingleObject(stopEvent, 20) == WAIT_OBJECT_0)
+					{
+						stopped = true;
+						::waveOutReset(hWaveOut); // 立即归还缓冲区并停止播放
+						break;
+					}
+				}
+				else
+				{
+					::Sleep(20);
+				}
+				const DWORD flags = std::atomic_ref<DWORD>(hdr.dwFlags).load(std::memory_order_relaxed);
+				if (flags & WHDR_DONE)
+				{
 					break;
 				}
 			}
-			else
+
+			::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
+			::waveOutClose(hWaveOut);
+
+			if (!stopped)
 			{
-				::Sleep(20);
-			}
-			const DWORD flags = std::atomic_ref<DWORD>(hdr.dwFlags).load(std::memory_order_relaxed);
-			if (flags & WHDR_DONE)
-			{
-				break;
+				::PostMessageW(hwnd, WM_APP_RECORD_PLAY_DONE, 0, 0);
 			}
 		}
-
-		::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
-		::waveOutClose(hWaveOut);
-
-		if (!stopped)
+		catch (...)
 		{
-			PostMessageW(hwnd, WM_APP_RECORD_PLAY_DONE, 0, 0);
+			postError(L"播放录音发生内部异常（内存不足或音频设备异常）。");
 		}
 		return 0;
 	}
@@ -1082,10 +1097,20 @@ namespace
 		::ResetEvent(g_playStopEvent);
 		g_playStopRequested = false;
 
-		auto* p = new RecordingPlayParams();
-		p->hwnd = hwnd;
-		p->wav = g_lastRecording; // 拷贝，避免播放期间被修改。
-		p->stopEvent = g_playStopEvent;
+		RecordingPlayParams* p = nullptr;
+		try
+		{
+			p = new RecordingPlayParams();
+			p->hwnd = hwnd;
+			p->wav = g_lastRecording; // 拷贝，避免播放期间被修改。
+			p->stopEvent = g_playStopEvent;
+		}
+		catch (...)
+		{
+			delete p;
+			SetStatus(hwnd, L"准备播放录音时内存不足，请稍后重试。");
+			return;
+		}
 		g_playThread = ::CreateThread(nullptr, 0, RecordingPlayThread, p, 0, nullptr);
 		if (!g_playThread)
 		{
@@ -1396,21 +1421,59 @@ namespace
 				return;
 			}
 			quota.llmHeld = true;
-			PostStatus(p->hwnd, L"正在调用多模态大模型进行口语对话…");
-			LlmResult r = AskAudio(p->llm, prompt, b64, p->chatHistory);
-			if (r.success)
+			bool llmMayHaveBeenBilled = false;
+			try
 			{
-				quota.llmHeld = false; // 本次调用成功，保留已扣额度
-				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
-					(LPARAM) new ChatFlowResult{ true, L"", r.content });
+				PostStatus(p->hwnd, L"正在调用多模态大模型进行口语对话…");
+				// 与主模式一致：进入 AskAudio 后请求可能已经发出，若后续抛异常，额度按可能已计费保守保留。
+				llmMayHaveBeenBilled = true;
+				LlmResult r = AskAudio(p->llm, prompt, b64, p->chatHistory);
+				if (r.success)
+				{
+					quota.llmHeld = false; // 本次调用成功，保留已扣额度
+					try
+					{
+						auto* chatMsg = new ChatFlowResult{ true, L"", r.content };
+						if (!::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(chatMsg)))
+							delete chatMsg;
+					}
+					catch (...)
+					{
+						::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, 0);
+					}
+				}
+				else
+				{
+					// 只有确定请求尚未被服务端处理/计费时才退还额度；发出后超时等不确定失败不退，避免突破每日上限。
+					quota.llmHeld = false;
+					if (!r.mayHaveBeenBilled) RefundLlm();
+					try
+					{
+						auto* chatMsg = new ChatFlowResult{ false, r.error, L"" };
+						if (!::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(chatMsg)))
+							delete chatMsg;
+					}
+					catch (...)
+					{
+						::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, 0);
+					}
+				}
 			}
-			else
+			catch (...)
 			{
-				// 只有确定请求尚未被服务端处理/计费时才退还额度；发出后超时等不确定失败不退，避免突破每日上限。
+				// 请求可能已经发出，异常路径不退还额度，并通过空 lparam 通知界面解除 busy 状态。
 				quota.llmHeld = false;
-				if (!r.mayHaveBeenBilled) RefundLlm();
-				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
-					(LPARAM) new ChatFlowResult{ false, r.error, L"" });
+				if (!llmMayHaveBeenBilled) RefundLlm();
+				try
+				{
+					auto* chatMsg = new ChatFlowResult{ false, L"对话请求处理时发生内部异常，请稍后重试。", L"" };
+					if (!::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(chatMsg)))
+						delete chatMsg;
+				}
+				catch (...)
+				{
+					::PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0, 0);
+				}
 			}
 			return;
 		}
@@ -1461,6 +1524,8 @@ namespace
 		quota.evalHeld = false; // 评测成功，保留已扣额度
 
 		// 评测完成，立即把评分推送到界面，不等待大模型点评。
+		// 评分推送失败（内存不足等）不能把已成功的评测升级成“评测失败”，只跳过评分显示继续点评。
+		try
 		{
 			auto* score = new EvalScoreResult();
 			score->ok = true;
@@ -1469,7 +1534,12 @@ namespace
 			score->flu = er.fluency;
 			score->comp = er.completeness;
 			score->wordsText = BuildWordsText(er);
-			PostMessageW(p->hwnd, WM_APP_EVAL_SCORE, 0, (LPARAM)score);
+			if (!::PostMessageW(p->hwnd, WM_APP_EVAL_SCORE, 0, reinterpret_cast<LPARAM>(score)))
+				delete score;
+		}
+		catch (...)
+		{
+			try { PostStatus(p->hwnd, L"评分显示内存不足，继续生成 AI 教学点评…"); } catch (...) {}
 		}
 
 		std::wstring feedback;
@@ -1568,9 +1638,17 @@ namespace
 			{
 				const std::wstring err = L"处理过程发生异常：" + nlohmann::utf8_to_wide(e.what());
 				if (freeMode)
-					PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, (LPARAM) new ChatFlowResult{ false, err, L"" });
+				{
+					auto* msg = new ChatFlowResult{ false, err, L"" };
+					if (!::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+						delete msg;
+				}
 				else
-					PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM) new EvalFlowResult{ false, err });
+				{
+					auto* msg = new EvalFlowResult{ false, err };
+					if (!::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+						delete msg;
+				}
 			}
 			catch (...)
 			{
@@ -1584,9 +1662,17 @@ namespace
 			{
 				const std::wstring err = L"处理过程发生未知异常，请重试。";
 				if (freeMode)
-					PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, (LPARAM) new ChatFlowResult{ false, err, L"" });
+				{
+					auto* msg = new ChatFlowResult{ false, err, L"" };
+					if (!::PostMessageW(hwnd, WM_APP_CHAT_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+						delete msg;
+				}
 				else
-					PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, (LPARAM) new EvalFlowResult{ false, err });
+				{
+					auto* msg = new EvalFlowResult{ false, err };
+					if (!::PostMessageW(hwnd, WM_APP_EVAL_RESULT, 0, reinterpret_cast<LPARAM>(msg)))
+						delete msg;
+				}
 			}
 			catch (...)
 			{
@@ -1710,8 +1796,18 @@ namespace
 		g_recordHangWarned = false;
 		SetIdleUi(hwnd);
 
-		std::vector<uint8_t> wav = g_recorder.WavData();
-		std::wstring err = g_recorder.LastError();
+		std::vector<uint8_t> wav;
+		std::wstring err;
+		try
+		{
+			wav = g_recorder.WavData();
+			err = g_recorder.LastError();
+		}
+		catch (...)
+		{
+			SetStatus(hwnd, L"读取录音结果时内存不足，本次录音作废。");
+			return;
+		}
 		if (!err.empty() || wav.size() <= 44)
 		{
 			if (!err.empty())
@@ -1727,7 +1823,15 @@ namespace
 		}
 
 		// 保存最近一次录音，供“播放录音”使用。
-		g_lastRecording = wav;
+		try
+		{
+			g_lastRecording = wav;
+		}
+		catch (...)
+		{
+			SetStatus(hwnd, L"保存录音时内存不足，本次录音作废。");
+			return;
+		}
 		StartProcessing(hwnd, std::move(wav));
 	}
 

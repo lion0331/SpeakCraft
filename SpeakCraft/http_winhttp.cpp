@@ -99,7 +99,9 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
 bool IsPreSendFailure(DWORD err) {
  // 仅这些错误可以确定性认为请求尚未到达服务端，重试不会造成重复调用/重复计费。
  return err == ERROR_WINHTTP_CANNOT_CONNECT ||
-    err == ERROR_WINHTTP_NAME_NOT_RESOLVED;
+    err == ERROR_WINHTTP_NAME_NOT_RESOLVED ||
+    err == ERROR_WINHTTP_SECURE_FAILURE ||
+    err == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED;
 }
 
 // 异常/提前返回时统一关闭 WinHTTP 句柄；声明顺序保证 request -> connect -> session 逆序析构。
@@ -188,6 +190,11 @@ HttpResponse HttpPost(const std::wstring& url,
 
  // 逐个添加调用方提供的请求头；Host 由 WinHTTP 根据连接主机生成，调用方若显式传入则覆盖。
  for (const auto& h : headers) {
+ if (h.first.empty() || h.first.find_first_of("\r\n") != std::string::npos ||
+  h.second.find_first_of("\r\n") != std::string::npos) {
+  result.error = L"请求头不合法：名称或值中包含空名称或换行符";
+  return result;
+ }
  std::wstring oneHeader = Utf8ToWide(h.first + ": " + h.second);
  DWORD addFlags = WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE;
  if (!::WinHttpAddRequestHeaders(hRequest,
@@ -253,14 +260,21 @@ HttpResponse HttpPost(const std::wstring& url,
  // （WinHTTP 自动解压后若移除了 Content-Encoding，后续会通过读取错误/上层 JSON 解析兜底。）
  bool encodedResponse = false;
  {
- wchar_t encoding[64] = {};
- DWORD encodingSize = sizeof(encoding);
- if (::WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_ENCODING,
-  WINHTTP_HEADER_NAME_BY_INDEX, encoding, &encodingSize, WINHTTP_NO_HEADER_INDEX) != FALSE)
- {
-  const std::wstring enc = LowerWide(std::wstring(encoding));
-  encodedResponse = !enc.empty() && enc != L"identity";
- }
+  wchar_t encoding[64] = {};
+  DWORD encodingSize = sizeof(encoding);
+  BOOL encOk = ::WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_ENCODING,
+   WINHTTP_HEADER_NAME_BY_INDEX, encoding, &encodingSize, WINHTTP_NO_HEADER_INDEX);
+  if (encOk != FALSE)
+  {
+   const std::wstring enc = LowerWide(std::wstring(encoding));
+   encodedResponse = !enc.empty() && enc != L"identity";
+  }
+  else if (::GetLastError() == ERROR_INSUFFICIENT_BUFFER && encodingSize > 0)
+  {
+   // Content-Encoding 头部较长导致固定缓冲区不够时，不能当成未压缩响应；
+   // 否则 WinHTTP 自动解压后仍按压缩后的 Content-Length 校验会误报截断。
+   encodedResponse = true;
+  }
  }
  if (hasContentLength && contentLength > kMaxResponseBytes) {
  result.error = L"响应体过大: " + std::to_wstring(contentLength) + L" 字节";

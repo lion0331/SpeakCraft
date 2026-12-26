@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <utility>
 
@@ -85,6 +86,11 @@ bool ProtectSecret(const std::wstring& plain, std::wstring& protectedOut) {
   CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
   return false; // 加密失败时绝不静默写明文
  }
+ struct LocalFreeGuard
+ {
+  void* ptr = nullptr;
+  ~LocalFreeGuard() { if (ptr) ::LocalFree(ptr); }
+ } outGuard{ outBlob.pbData };
  static const wchar_t kHex[] = L"0123456789abcdef";
  std::wstring out = L"dpapi:";
  out.reserve(6 + static_cast<size_t>(outBlob.cbData) * 2);
@@ -92,7 +98,6 @@ bool ProtectSecret(const std::wstring& plain, std::wstring& protectedOut) {
   out += kHex[(outBlob.pbData[i] >> 4) & 0xF];
   out += kHex[outBlob.pbData[i] & 0xF];
  }
- ::LocalFree(outBlob.pbData);
  protectedOut = std::move(out);
  return true;
 }
@@ -124,8 +129,12 @@ std::wstring UnprotectSecret(const std::wstring& stored, bool& decryptFailed) {
   decryptFailed = true;
   return L""; // 换了 Windows 用户/机器后无法解密，按未配置处理，但由上层提示且不覆盖原密文
  }
+ struct LocalFreeGuard
+ {
+  void* ptr = nullptr;
+  ~LocalFreeGuard() { if (ptr) ::LocalFree(ptr); }
+ } outGuard{ outBlob.pbData };
  std::string utf8(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
- ::LocalFree(outBlob.pbData);
  return Utf8ToWideLocal(utf8);
 }
 
@@ -178,9 +187,23 @@ int SafeLimit(int limit, int def) {
 } // namespace
 
 std::wstring GetExeDir() {
- wchar_t buf[32768] = {};
- DWORD n = ::GetModuleFileNameW(nullptr, buf, 32768);
- std::wstring path(buf, n);
+ // 动态扩容直到获取完整路径；固定 32768 缓冲区在极端长路径下可能被截断而找不到 INI。
+ DWORD size = MAX_PATH;
+ std::wstring path;
+ for (;;) {
+  path.resize(size);
+  const DWORD n = ::GetModuleFileNameW(nullptr, path.data(), size);
+  if (n == 0) return L"";
+  if (n < size) {
+   path.resize(n);
+   break;
+  }
+  if (size >= 32768) {
+   path.resize(n);
+   break;
+  }
+  size = (std::min)(size * 2, static_cast<DWORD>(32768));
+ }
  size_t pos = path.find_last_of(L'\\');
  if (pos != std::wstring::npos) path = path.substr(0, pos);
  return path;

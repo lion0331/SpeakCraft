@@ -136,10 +136,10 @@ public:
                 return static_cast<int>(*p);
             }
             if (const auto* p = std::get_if<double>(&m_value)) {
-                if (!std::isfinite(*p) ||
+                if (!std::isfinite(*p) || std::floor(*p) != *p ||
                     *p < static_cast<double>((std::numeric_limits<int>::min)()) ||
                     *p > static_cast<double>((std::numeric_limits<int>::max)()))
-                    throw std::runtime_error("json: number out of int range");
+                    throw std::runtime_error("json: number is not an integer in int range");
                 return static_cast<int>(*p);
             }
             if (const auto* p = std::get_if<bool>(&m_value)) return *p ? 1 : 0;
@@ -147,10 +147,10 @@ public:
         } else if constexpr (std::is_same_v<T, int64_t>) {
             if (const auto* p = std::get_if<int64_t>(&m_value)) return *p;
             if (const auto* p = std::get_if<double>(&m_value)) {
-                if (!std::isfinite(*p) ||
+                if (!std::isfinite(*p) || std::floor(*p) != *p ||
                     *p < static_cast<double>((std::numeric_limits<int64_t>::min)()) ||
                     *p >= 9223372036854775808.0) // 2^63 超出 int64_t 上界
-                    throw std::runtime_error("json: number out of int64 range");
+                    throw std::runtime_error("json: number is not an integer in int64 range");
                 return static_cast<int64_t>(*p);
             }
             throw std::runtime_error("json: value is not an integer");
