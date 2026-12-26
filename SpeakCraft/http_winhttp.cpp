@@ -59,39 +59,38 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
  else
   parts.path = clean.substr(hostEnd);
 
- auto parsePort = [](const std::wstring& text, INTERNET_PORT def) -> INTERNET_PORT {
-  if (text.empty()) return def;
+ auto parsePort = [](const std::wstring& text, INTERNET_PORT& port) -> bool {
+  if (text.empty()) return true; // 使用预置的默认端口
   wchar_t* end = nullptr;
   errno = 0;
   const unsigned long value = std::wcstoul(text.c_str(), &end, 10);
-  if (errno != 0 || !end || *end != L'\0' || value == 0 || value > 65535) return def;
-  return static_cast<INTERNET_PORT>(value);
+  if (errno != 0 || !end || *end != L'\0' || value == 0 || value > 65535) return false;
+  port = static_cast<INTERNET_PORT>(value);
+  return true;
  };
 
  // 去掉可能存在的 userinfo（user:pass@host），虽然本项目不会用到。
  size_t atPos = hostPort.rfind(L'@');
  if (atPos != std::wstring::npos) hostPort = hostPort.substr(atPos + 1);
 
+ parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
  if (!hostPort.empty() && hostPort.front() == L'[') {
  // IPv6 字面量：[::1]:443
  size_t close = hostPort.find(L']');
  if (close == std::wstring::npos) return false;
  parts.host = LowerWide(hostPort.substr(1, close - 1));
- parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
- if (close + 1 < hostPort.size() && hostPort[close + 1] == L':') {
-  parts.port = parsePort(hostPort.substr(close + 2),
-   parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT);
+ if (close + 1 < hostPort.size()) {
+  if (hostPort[close + 1] != L':' || !parsePort(hostPort.substr(close + 2), parts.port)) return false;
  }
  } else {
  size_t colon = hostPort.rfind(L':');
  if (colon != std::wstring::npos) {
   parts.host = LowerWide(hostPort.substr(0, colon));
-  parts.port = parsePort(hostPort.substr(colon + 1),
-   parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT);
+  if (!parsePort(hostPort.substr(colon + 1), parts.port)) return false;
  } else {
  parts.host = LowerWide(hostPort);
- parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
  }
+ if (parts.host.find(L':') != std::wstring::npos) return false; // 未加方括号的 IPv6 字面量非法
  }
 
  return !parts.host.empty();
@@ -165,9 +164,7 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
 
- // 大模型（尤其多模态）生成过程中可能长时间不返回数据，
- // 若接收超时与整体超时相同，容易在生成阶段触发 12002 (ERROR_WINHTTP_TIMEOUT)。
- // 这里保持解析/连接/发送超时不变，单独放宽接收超时。
+ // 请求/接收超时严格按调用方传入的配置执行；解析、连接、发送也使用同一超时。
  ::WinHttpSetTimeouts(hRequest, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
 
  // 启用 WinHTTP 自动解压（Win8.1+），防止代理/服务端返回 gzip/deflate 响应时把压缩数据交给 JSON 解析。
@@ -206,8 +203,9 @@ HttpResponse HttpPost(const std::wstring& url,
  ::WinHttpCloseHandle(hRequest);
  ::WinHttpCloseHandle(hConnect);
  ::WinHttpCloseHandle(hSession);
- // 连接阶段失败可重试；其余（可能已发出请求）直接返回。
+ // 连接阶段失败可重试；明确属于预发送的失败才可视为未计费，其余发送阶段错误（超时/连接中断等）请求可能已到达服务端，按可能计费处理。
  if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
+ result.requestMayHaveBeenBilled = !IsPreSendFailure(err);
  return result;
  }
  // 请求已经发出：之后失败服务端可能已经处理并计费，不再重试也不退还本地额度。
@@ -249,6 +247,18 @@ HttpResponse HttpPost(const std::wstring& url,
  &contentLength,
  &contentLengthSize,
  WINHTTP_NO_HEADER_INDEX) != FALSE;
+ // 自动解压时 Content-Length 可能仍是压缩前的线上长度，与解压后的 body.size() 不可直接比较。
+ bool encodedResponse = false;
+ {
+  wchar_t encoding[64] = {};
+  DWORD encodingSize = sizeof(encoding);
+  if (::WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_ENCODING,
+   WINHTTP_HEADER_NAME_BY_INDEX, encoding, &encodingSize, WINHTTP_NO_HEADER_INDEX) != FALSE)
+  {
+   const std::wstring enc = LowerWide(std::wstring(encoding));
+   encodedResponse = !enc.empty() && enc != L"identity";
+  }
+ }
  if (hasContentLength && contentLength > kMaxResponseBytes) {
  result.error = L"响应体过大: " + std::to_wstring(contentLength) + L" 字节";
  ::WinHttpCloseHandle(hRequest);
@@ -295,8 +305,8 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
 
- // 若响应带有 Content-Length，校验是否已读取完整。
- if (hasContentLength && result.body.size() < static_cast<size_t>(contentLength)) {
+ // 若响应带有 Content-Length 且不是压缩编码，校验是否已读取完整。
+ if (hasContentLength && !encodedResponse && result.body.size() < static_cast<size_t>(contentLength)) {
  result.error = L"响应体不完整: 已接收 " + std::to_wstring(result.body.size()) +
   L" 字节, 应为 " + std::to_wstring(contentLength) + L" 字节";
  ::WinHttpCloseHandle(hRequest);

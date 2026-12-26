@@ -19,6 +19,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "json.hpp"
@@ -568,8 +569,16 @@ namespace
       size_t q = p;
       while (q < s_.size() && (std::isalnum(static_cast<unsigned char>(s_[q])) || s_[q] == '_' || s_[q] == '-'))
        ++q;
-      while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
-      nextIsKey = q < s_.size() && s_[q] == ':';
+      if (q + 2 < s_.size() && s_[q] == ':' && s_[q + 1] == '/' && s_[q + 2] == '/')
+      {
+       // "https://..." 这类带协议头的裸字符串值，不能把冒号前的前缀误判成下一个 key。
+       nextIsKey = false;
+      }
+      else
+      {
+       while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
+       nextIsKey = q < s_.size() && s_[q] == ':';
+      }
      }
      else
      {
@@ -757,14 +766,17 @@ namespace
  EvalResult SoeWebSocketEvaluate(const std::wstring& host,
                                  const std::wstring& pathAndQuery,
                                  const std::vector<uint8_t>& audio,
-                                 DWORD timeoutMs)
+                                 DWORD timeoutMs,
+                                 bool& mayHaveBeenBilledOut)
  {
   EvalResult res;
+  mayHaveBeenBilledOut = false;
   HINTERNET hSession = nullptr;
   HINTERNET hConnect = nullptr;
   HINTERNET hRequest = nullptr;
   HINTERNET hWebSocket = nullptr;
   SoeReceiveState rx; // 提前声明，避免 goto cleanup 跳过带非平凡构造的局部对象
+  std::string pendingText; // 握手阶段已收到但尚未拼成完整 JSON 的后续文本
 
   hSession = ::WinHttpOpen(L"SpeakCraft/1.0",
                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -774,6 +786,14 @@ namespace
   if (!hSession)
   {
    res.error = L"WinHttpOpen 失败，错误码 " + std::to_wstring(::GetLastError());
+   goto cleanup;
+  }
+
+  // DNS 解析和 TCP/TLS 连接发生在 WinHttpConnect，必须先在 session 上设置超时；
+  // 只在 hRequest 上设置只能约束连接建立之后的请求收发。
+  if (!::WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs))
+  {
+   res.error = L"设置网络超时失败，错误码 " + std::to_wstring(::GetLastError());
    goto cleanup;
   }
 
@@ -904,6 +924,12 @@ namespace
     ProcessSoeMessage(extra, rx);
     if (rx.failed || rx.finalSeen) break;
    }
+   // 同帧中若包含第二条尚未收完整的 JSON，不能丢掉；留给后续接收循环继续拼接。
+   if (!handshakeText.empty())
+   {
+    pendingText = std::move(handshakeText);
+    handshakeText.clear();
+   }
    if (rx.failed)
    {
     res.error = rx.error;
@@ -930,6 +956,7 @@ namespace
    }
    // 音频已成功发出：此后无论超时、断开还是结果异常，服务端都可能已处理并计费，不能退还本地额度。
    res.mayHaveBeenBilled = true;
+   mayHaveBeenBilledOut = true;
 
    static const char kEndMessage[] = "{\"type\": \"end\"}";
    err = ::WinHttpWebSocketSend(hWebSocket,
@@ -944,7 +971,7 @@ namespace
   }
 
   {
-   std::string textBuf;
+   std::string textBuf = std::move(pendingText);
    bool connectionClosed = false;
 
    for (;;)
@@ -1153,7 +1180,28 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  DWORD timeout = cfg.timeoutMs > 0 ? static_cast<DWORD>(cfg.timeoutMs) : 60000;
  if (timeout < 10000) timeout = 10000;
 
- res = SoeWebSocketEvaluate(hostW, Utf8ToWide(pathAndQuery), wavData, timeout);
+ bool billed = false;
+ try
+ {
+  res = SoeWebSocketEvaluate(hostW, Utf8ToWide(pathAndQuery), wavData, timeout, billed);
+ }
+ catch (const std::exception& e)
+ {
+  // 音频发出后若发生内存分配等异常，也必须按“可能已计费”处理，避免误退额度。
+  res = EvalResult{};
+  res.mayHaveBeenBilled = billed;
+  res.error = L"评测过程发生异常，请重试。";
+  const char* what = e.what();
+  if (what && *what) res.error += L"（" + Utf8ToWide(what) + L"）";
+  return res;
+ }
+ catch (...)
+ {
+  res = EvalResult{};
+  res.mayHaveBeenBilled = billed;
+  res.error = L"评测过程发生未知异常，请重试。";
+  return res;
+ }
  if (!res.success) return res;
 
  #ifdef _DEBUG

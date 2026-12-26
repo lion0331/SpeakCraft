@@ -1252,8 +1252,28 @@ namespace
 		PostMessageW(hwnd, WM_APP_STATUS, 0, (LPARAM) new std::wstring(text));
 	}
 
+	// 预扣额度守卫：正常路径会显式结算并清空；若扣额度后、结算前抛异常，
+	// 析构时自动退还，避免 ProcessThread 的异常兜底漏退本地额度。
+	struct QuotaGuard
+	{
+		bool evalHeld = false;
+		bool llmHeld = false;
+		~QuotaGuard()
+		{
+			try
+			{
+				if (evalHeld) RefundEval();
+				if (llmHeld) RefundLlm();
+			}
+			catch (...)
+			{
+			}
+		}
+	};
+
 	void ProcessFlow(ProcessParams* p)
 	{
+		QuotaGuard quota;
 		if (p->freeMode)
 		{
 			// 副模式：自由口语对话（多模态音频，手动开启，默认关闭）
@@ -1271,6 +1291,12 @@ namespace
 						L"当前配置的模型不是多模态模型，无法进行音频对话。请在设置中将模型类型改为“多模态”，或改用 qwen-omni 等音频模型。", L"" });
 				return;
 			}
+			// 先在扣额度前完成录音编码和提示词构造：这两步若因内存不足抛异常，不应消耗额度。
+			std::string b64 = base64::encode(std::string(
+				reinterpret_cast<const char*>(p->wav.data()), p->wav.size()));
+			std::wstring prompt = L"你是英语口语陪练老师。请针对用户刚才说的英语内容进行："
+				L"纠音、语法纠错、更地道表达建议，并用简短自然的方式继续对话。"
+				L"请先用中文给出简洁点评，再给出英文回复。";
 			const QuotaStatus qs = TryConsumeLlm(p->limits.dailyLlmLimit);
 			if (qs != QuotaStatus::Ok)
 			{
@@ -1281,21 +1307,19 @@ namespace
 					(LPARAM) new ChatFlowResult{ false, msg, L"" });
 				return;
 			}
+			quota.llmHeld = true;
 			PostStatus(p->hwnd, L"正在调用多模态大模型进行口语对话…");
-			std::string b64 = base64::encode(std::string(
-				reinterpret_cast<const char*>(p->wav.data()), p->wav.size()));
-			std::wstring prompt = L"你是英语口语陪练老师。请针对用户刚才说的英语内容进行："
-				L"纠音、语法纠错、更地道表达建议，并用简短自然的方式继续对话。"
-				L"请先用中文给出简洁点评，再给出英文回复。";
 			LlmResult r = AskAudio(p->llm, prompt, b64, p->chatHistory);
 			if (r.success)
 			{
+				quota.llmHeld = false; // 本次调用成功，保留已扣额度
 				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
 					(LPARAM) new ChatFlowResult{ true, L"", r.content });
 			}
 			else
 			{
 				// 只有确定请求尚未被服务端处理/计费时才退还额度；发出后超时等不确定失败不退，避免突破每日上限。
+				quota.llmHeld = false;
 				if (!r.mayHaveBeenBilled) RefundLlm();
 				PostMessageW(p->hwnd, WM_APP_CHAT_RESULT, 0,
 					(LPARAM) new ChatFlowResult{ false, r.error, L"" });
@@ -1335,15 +1359,18 @@ namespace
 			return;
 		}
 
+		quota.evalHeld = true;
 		PostStatus(p->hwnd, L"正在调用口语评测接口…");
 		EvalResult er = EvaluateSpeech(p->eval, p->eval.appId, p->refText, p->wav);
 		if (!er.success)
 		{
+			quota.evalHeld = false;
 			if (!er.mayHaveBeenBilled) RefundEval();
 			PostMessageW(p->hwnd, WM_APP_EVAL_RESULT, 0,
 				(LPARAM) new EvalFlowResult{ false, er.error });
 			return;
 		}
+		quota.evalHeld = false; // 评测成功，保留已扣额度
 
 		// 评测完成，立即把评分推送到界面，不等待大模型点评。
 		{
@@ -1381,15 +1408,18 @@ namespace
 			}
 			else
 			{
+				quota.llmHeld = true;
 				PostStatus(p->hwnd, L"评测完成，正在生成 AI 教学点评…");
 				LlmResult lr = AskText(p->llm, BuildPrompt(p->refText, er.rawJson));
 				if (!lr.success)
 				{
+					quota.llmHeld = false;
 					if (!lr.mayHaveBeenBilled) RefundLlm();
 					feedback = L"AI 点评失败：" + lr.error;
 				}
 				else
 				{
+					quota.llmHeld = false;
 					feedback = lr.content;
 					feedbackGenerated = true;
 				}
@@ -1641,6 +1671,10 @@ namespace
 		{
 			ready += L"\n注意：部分密钥无法解密（配置可能来自其他 Windows 用户/电脑），请到“设置”重新填写；留空保存不会覆盖原密文。";
 		}
+		if (ConfigUsageResetFailed())
+		{
+			ready += L"\n注意：配置目录可能无写入权限，今日用量清零/统计可能无法保存。";
+		}
 		SetIdleUi(hwnd);
 		SetStatus(hwnd, ready.c_str());
 	}
@@ -1754,7 +1788,7 @@ namespace
 					if (stopTimeout || autoStopTimeout)
 					{
 						g_recordHangWarned = true;
-						SetStatus(hwnd, L"录音线程长时间未响应（麦克风驱动可能卡住）。请再次停止或关闭程序；关闭时会询问是否强制退出。");
+						SetStatus(hwnd, L"录音线程长时间未响应（麦克风驱动可能卡住）。请关闭程序；关闭时会询问是否强制退出。");
 					}
 				}
 			}
@@ -2071,7 +2105,7 @@ namespace
 		}
 		else
 		{
-			MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限，或密钥加密失败（加密失败时不会降级为明文写入）。\n本次设置仅在当前进程内生效。",
+			MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限、磁盘写入失败，或密钥加密失败（加密失败时不会降级为明文写入）。\n可能仅有部分字段写入成功；本次进程内仍使用当前填写的值，请检查配置文件与写入权限。",
 				L"提示", MB_ICONWARNING);
 		}
 		EndDialog(hwnd, 0);

@@ -31,6 +31,7 @@ constexpr DWORD kConfigBufChars = 16384;
 bool g_decryptFailedSecretId = false;
 bool g_decryptFailedSecretKey = false;
 bool g_decryptFailedLlmKey = false;
+bool g_usageResetFailed = false;
 
 // 跨进程/多实例额度计数锁：避免两个 SpeakCraft 实例同时读改写 INI 导致突破每日上限。
 class ScopedQuotaLock {
@@ -228,46 +229,54 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
  if (limits.dailyEvalLimit <= 0) limits.dailyEvalLimit = 200;
  if (limits.dailyLlmLimit <= 0) limits.dailyLlmLimit = 50;
 
- ResetUsageIfNeeded();
+ {
+ ScopedQuotaLock lock;
+ g_usageResetFailed = !lock.Locked() || !ResetUsageIfNeeded();
+ }
 }
 
 bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limits) {
+ // 第一步：先把所有需要加密的密钥完成加密，再进行任何 INI 写入。
+ // 这样 DPAPI 加密失败时不会出现前面字段已写入、后面密钥没保存的半成品配置。
+ const bool skipSecretId = g_decryptFailedSecretId && eval.secretId.empty();
+ const bool skipSecretKey = g_decryptFailedSecretKey && eval.secretKey.empty();
+ const bool skipLlmKey = g_decryptFailedLlmKey && llm.apiKey.empty();
+ std::wstring storedSecretId;
+ std::wstring storedSecretKey;
+ std::wstring storedLlmKey;
+ if (!skipSecretId && !ProtectSecret(eval.secretId, storedSecretId)) return false;
+ if (!skipSecretKey && !ProtectSecret(eval.secretKey, storedSecretKey)) return false;
+ if (!skipLlmKey && !ProtectSecret(llm.apiKey, storedLlmKey)) return false;
+
  bool ok = true;
- ok = SetIniString(L"eval", L"provider", eval.provider) && ok;
-
- // 密钥字段：若本次加载时解密失败且用户仍留空，跳过写入以保留原密文，避免空串覆盖导致原配置永久丢失。
- auto saveSecret = [&ok](const wchar_t* section, const wchar_t* key, const std::wstring& plain,
-  bool& decryptFailedFlag) -> bool {
-  if (decryptFailedFlag && plain.empty()) return true; // 保留原密文，本次不算写失败
-  std::wstring stored;
-  if (!ProtectSecret(plain, stored)) {
-   ok = false; // 加密失败：不写明文，保留旧值并由上层提示保存失败
-   return false;
-  }
-  if (!SetIniString(section, key, stored)) {
-   ok = false;
-   return false;
-  }
-  decryptFailedFlag = false;
-  return true;
+ auto apply = [&ok](bool result) -> bool {
+  if (!result) ok = false;
+  return result;
  };
- saveSecret(L"eval", L"secret_id", eval.secretId, g_decryptFailedSecretId);
- saveSecret(L"eval", L"secret_key", eval.secretKey, g_decryptFailedSecretKey);
- ok = SetIniString(L"eval", L"endpoint", eval.endpoint) && ok;
- ok = SetIniString(L"eval", L"app_id", eval.appId) && ok;
- ok = SetIniString(L"eval", L"version", eval.version) && ok;
- ok = SetIniString(L"eval", L"region", eval.region) && ok;
- ok = SetIniInt(L"eval", L"timeout_ms", eval.timeoutMs) && ok;
+ auto writeSecret = [&apply, &ok](const wchar_t* section, const wchar_t* key,
+  const std::wstring& stored, bool skip, bool& decryptFailedFlag) {
+  if (skip) return; // 解密失败且用户留空：保留旧密文，本次不算写失败
+  if (apply(SetIniString(section, key, stored))) decryptFailedFlag = false;
+ };
 
- saveSecret(L"llm", L"api_key", llm.apiKey, g_decryptFailedLlmKey);
- ok = SetIniString(L"llm", L"endpoint", llm.endpoint) && ok;
- ok = SetIniString(L"llm", L"model", llm.model) && ok;
- ok = SetIniString(L"llm", L"model_type", llm.modelType) && ok;
- ok = SetIniInt(L"llm", L"timeout_ms", llm.timeoutMs) && ok;
- ok = SetIniInt(L"llm", L"enable_feedback", llm.feedbackEnabled ? 1 : 0) && ok;
+ apply(SetIniString(L"eval", L"provider", eval.provider));
+ writeSecret(L"eval", L"secret_id", storedSecretId, skipSecretId, g_decryptFailedSecretId);
+ writeSecret(L"eval", L"secret_key", storedSecretKey, skipSecretKey, g_decryptFailedSecretKey);
+ apply(SetIniString(L"eval", L"endpoint", eval.endpoint));
+ apply(SetIniString(L"eval", L"app_id", eval.appId));
+ apply(SetIniString(L"eval", L"version", eval.version));
+ apply(SetIniString(L"eval", L"region", eval.region));
+ apply(SetIniInt(L"eval", L"timeout_ms", eval.timeoutMs));
 
- ok = SetIniInt(L"limits", L"daily_eval_limit", limits.dailyEvalLimit) && ok;
- ok = SetIniInt(L"limits", L"daily_llm_limit", limits.dailyLlmLimit) && ok;
+ writeSecret(L"llm", L"api_key", storedLlmKey, skipLlmKey, g_decryptFailedLlmKey);
+ apply(SetIniString(L"llm", L"endpoint", llm.endpoint));
+ apply(SetIniString(L"llm", L"model", llm.model));
+ apply(SetIniString(L"llm", L"model_type", llm.modelType));
+ apply(SetIniInt(L"llm", L"timeout_ms", llm.timeoutMs));
+ apply(SetIniInt(L"llm", L"enable_feedback", llm.feedbackEnabled ? 1 : 0));
+
+ apply(SetIniInt(L"limits", L"daily_eval_limit", limits.dailyEvalLimit));
+ apply(SetIniInt(L"limits", L"daily_llm_limit", limits.dailyLlmLimit));
  return ok;
 }
 
@@ -327,10 +336,24 @@ bool ConfigHasDecryptFailure() {
  return g_decryptFailedSecretId || g_decryptFailedSecretKey || g_decryptFailedLlmKey;
 }
 
+bool ConfigUsageResetFailed() {
+ return g_usageResetFailed;
+}
+
 std::wstring GetUsageText(const Limits& limits) {
+ // 同一把跨进程配额锁内一次读出两项计数，避免两次加锁之间另一实例/后台线程修改导致快照不一致。
+ int evalUsed = 0;
+ int llmUsed = 0;
+ {
+  ScopedQuotaLock lock;
+  if (lock.Locked()) ResetUsageIfNeeded();
+  evalUsed = GetIniInt(L"usage", L"eval_count", 0);
+  llmUsed = GetIniInt(L"usage", L"llm_count", 0);
+ }
+ if (evalUsed < 0) evalUsed = 0;
+ if (llmUsed < 0) llmUsed = 0;
  wchar_t buf[160] = {};
  _snwprintf_s(buf, _TRUNCATE, L"评测 %d/%d · 大模型 %d/%d",
- GetEvalUsedToday(), limits.dailyEvalLimit,
- GetLlmUsedToday(), limits.dailyLlmLimit);
+  evalUsed, limits.dailyEvalLimit, llmUsed, limits.dailyLlmLimit);
  return buf;
 }

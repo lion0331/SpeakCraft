@@ -124,7 +124,15 @@ std::wstring ExtractContent(const nlohmann::json& root) {
 
 std::wstring BodySnippet(const std::string& body) {
  if (body.empty()) return L"";
- return nlohmann::utf8_to_wide(body.substr(0, std::min<size_t>(body.size(), 400)));
+ const size_t limit = 400;
+ size_t cut = std::min<size_t>(body.size(), limit);
+ // 截断到 400 字节时退回 UTF-8 字符边界，避免把中文等多字节字符切成半个产生乱码。
+ if (cut < body.size()) {
+  while (cut > 0 && (static_cast<unsigned char>(body[cut]) & 0xC0) == 0x80) --cut;
+ }
+ std::wstring text = nlohmann::utf8_to_wide(body.substr(0, cut));
+ if (cut < body.size()) text += L"…";
+ return text;
 }
 
 std::wstring HttpErrorText(const std::wstring& prefix, const HttpResponse& http) {

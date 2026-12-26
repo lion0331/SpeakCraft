@@ -63,3 +63,6 @@ std::wstring GetUsageText(const Limits& limits);
 // 本次 LoadConfig 是否有 dpapi: 密文解密失败（配置可能被复制到其他 Windows 用户/电脑，或密文损坏）。
 // 解密失败的密钥在界面上为空；在用户重新填写前 SaveConfig 不会用空串覆盖原密文。
 bool ConfigHasDecryptFailure();
+
+// 加载配置时跨日用量清零是否失败（例如 exe 目录只读或无写权限）。
+bool ConfigUsageResetFailed();
