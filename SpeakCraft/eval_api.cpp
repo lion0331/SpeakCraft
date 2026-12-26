@@ -905,7 +905,7 @@ namespace
    DWORD read = 0;
    if (!::WinHttpReadData(hRequest, chunk.data(), toRead, &read) || read == 0) break;
    body.append(chunk.data(), read);
-   if (read < toRead) break;
+   // WinHttpReadData 允许返回小于请求长度的短读，继续循环查询剩余数据，不能当作流结束。
   }
   return body;
  }
@@ -988,7 +988,12 @@ namespace
    goto cleanup;
   }
 
-  hConnect = ::WinHttpConnect(hSession, host.c_str(),
+  // WinHTTP 要求 IPv6 字面量在 WinHttpConnect 中带方括号；签名和 Host 仍使用不带括号的主机名。
+  hConnect = ::WinHttpConnect(hSession,
+                               (host.find(L':') != std::wstring::npos &&
+                                (host.empty() || host.front() != L'['))
+                                ? (L"[" + host + L"]").c_str()
+                                : host.c_str(),
                                port != 0 ? port : INTERNET_DEFAULT_HTTPS_PORT, 0);
   if (!hConnect)
   {
@@ -1408,9 +1413,8 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  if (!res.success) return res;
 
  #ifdef _DEBUG
- OutputDebugStringA("==== SOE RAW RESULT BEGIN ====\n");
- OutputDebugStringA(res.rawJson.c_str());
- OutputDebugStringA("\n==== SOE RAW RESULT END ====\n");
+ // 只输出长度，避免把包含用户口语明细的完整原始 JSON 泄露到调试器日志。
+ OutputDebugStringA(("SOE eval success, raw bytes=" + std::to_string(res.rawJson.size()) + "\n").c_str());
 #endif
  return res;
 }

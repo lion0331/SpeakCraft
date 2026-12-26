@@ -275,15 +275,15 @@ void WasapiRecorder::Run() {
             SetError(L"获取音频采集客户端失败");
             break;
         }
+        const ULONGLONG deadline = ::GetTickCount64() +
+            static_cast<ULONGLONG>(m_maxSeconds) * 1000ull;
+        const size_t maxPcmBytes = static_cast<size_t>(kByteRate) * static_cast<size_t>(m_maxSeconds);
+        // 先把缓冲预留在 Start 之前，避免音频流已启动后因分配异常退出导致状态不一致。
+        pcm.reserve(maxPcmBytes);
         if (FAILED(pAudioClient->Start())) {
             SetError(L"启动录音失败，请确认麦克风未被其他程序独占占用");
             break;
         }
-
-        const ULONGLONG deadline = ::GetTickCount64() +
-            static_cast<ULONGLONG>(m_maxSeconds) * 1000ull;
-        const size_t maxPcmBytes = static_cast<size_t>(kByteRate) * static_cast<size_t>(m_maxSeconds);
-        pcm.reserve(maxPcmBytes);
 
         bool captureOk = true;
         // 采集循环：任何一次迭代都会检查停止事件，保证 Stop() 能立即生效

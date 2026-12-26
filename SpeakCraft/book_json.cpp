@@ -38,7 +38,7 @@ std::string ReadAllText(const std::wstring& path) {
         std::wstring wide;
         size_t n = (bytes.size() - 2) / 2;
         wide.resize(n);
-        std::memcpy(wide.data(), bytes.data() + 2, n * 2);
+        if (n > 0) std::memcpy(wide.data(), bytes.data() + 2, n * 2);
         return nlohmann::wide_to_utf8(wide);
     }
 
@@ -128,35 +128,41 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
         }
     } while (::FindNextFileW(hFind, &fd));
 
-    // 按文件名排序，保证多个文件出现重复 book/lesson 时保留哪一份是确定的。
-    std::sort(files.begin(), files.end());
-    for (const auto& file : files) {
-        const size_t oldSize = m_lessons.size();
-        try {
-            std::string text = ReadAllText(file);
-            if (text.empty()) continue;
-            // 先解析到临时数组，整份文件成功后一次性合并，避免异常时把半份教材留在内存里。
-            std::vector<Lesson> parsed;
-            if (!ParseLessonFile(text, parsed)) continue;
-            for (auto& lesson : parsed) m_lessons.push_back(std::move(lesson));
-        } catch (...) {
-            // 读取/分配异常不能穿透到 UI 初始化；回滚本文件已追加的部分后继续加载其他文件。
-            try { m_lessons.resize(oldSize); } catch (...) {}
-            continue;
+    // 排序/去重也可能在极端 OOM 下抛异常；返回 false 交由上层显示加载失败，而不是穿透窗口回调。
+    try {
+        // 按文件名排序，保证多个文件出现重复 book/lesson 时保留哪一份是确定的。
+        std::sort(files.begin(), files.end());
+        for (const auto& file : files) {
+            const size_t oldSize = m_lessons.size();
+            try {
+                std::string text = ReadAllText(file);
+                if (text.empty()) continue;
+                // 先解析到临时数组，整份文件成功后一次性合并，避免异常时把半份教材留在内存里。
+                std::vector<Lesson> parsed;
+                if (!ParseLessonFile(text, parsed)) continue;
+                for (auto& lesson : parsed) m_lessons.push_back(std::move(lesson));
+            } catch (...) {
+                // 读取/分配异常不能穿透到 UI 初始化；回滚本文件已追加的部分后继续加载其他文件。
+                try { m_lessons.resize(oldSize); } catch (...) {}
+                continue;
+            }
         }
+
+        // 用稳定排序保留前面文件名排序决定的文件先后顺序，保证重复 book/lesson 时保留的那一份是确定的。
+        std::stable_sort(m_lessons.begin(), m_lessons.end(), [](const Lesson& a, const Lesson& b) {
+            if (a.book != b.book) return a.book < b.book;
+            return a.lesson < b.lesson;
+        });
+
+        // 多个文件里出现相同 book/lesson 时只保留第一份，避免下拉框出现重复课程。
+        m_lessons.erase(std::unique(m_lessons.begin(), m_lessons.end(),
+            [](const Lesson& a, const Lesson& b) {
+                return a.book == b.book && a.lesson == b.lesson;
+            }), m_lessons.end());
+    } catch (...) {
+        m_lessons.clear();
+        return false;
     }
-
-    // 用稳定排序保留前面文件名排序决定的文件先后顺序，保证重复 book/lesson 时保留的那一份是确定的。
- std::stable_sort(m_lessons.begin(), m_lessons.end(), [](const Lesson& a, const Lesson& b) {
-        if (a.book != b.book) return a.book < b.book;
-        return a.lesson < b.lesson;
-    });
-
-    // 多个文件里出现相同 book/lesson 时只保留第一份，避免下拉框出现重复课程。
-    m_lessons.erase(std::unique(m_lessons.begin(), m_lessons.end(),
-        [](const Lesson& a, const Lesson& b) {
-            return a.book == b.book && a.lesson == b.lesson;
-        }), m_lessons.end());
 
     return !m_lessons.empty();
 }

@@ -36,6 +36,15 @@ struct UrlParts {
  bool https = true;
 };
 
+std::wstring RedactUrlForDisplay(const std::wstring& url) {
+ const size_t schemePos = url.find(L"://");
+ const size_t hostStart = (schemePos == std::wstring::npos) ? 0 : schemePos + 3;
+ const size_t hostEnd = url.find_first_of(L"/?#", hostStart);
+ const size_t atPos = url.rfind(L'@', hostEnd == std::wstring::npos ? std::wstring::npos : hostEnd - 1);
+ if (atPos == std::wstring::npos || atPos < hostStart) return url;
+ return url.substr(0, hostStart) + L"***" + url.substr(atPos);
+}
+
 bool ParseUrl(const std::wstring& url, UrlParts& parts) {
  size_t schemePos = url.find(L"://");
  size_t hostStart = (schemePos == std::wstring::npos) ? 0 : schemePos + 3;
@@ -131,7 +140,7 @@ HttpResponse HttpPost(const std::wstring& url,
  HttpResponse result;
  UrlParts parts;
  if (!ParseUrl(url, parts)) {
- result.error = L"URL 格式错误: " + url;
+ result.error = L"URL 格式错误: " + RedactUrlForDisplay(url);
  return result;
  }
 
@@ -140,7 +149,7 @@ HttpResponse HttpPost(const std::wstring& url,
  for (int attempt = 1; attempt <= 3; ++attempt) {
  result = HttpResponse{};
  try {
- result.url = url;
+ result.url = RedactUrlForDisplay(url);
 
  // 严格按调用方配置的超时执行（设置页可分别配置评测/大模型超时），异常小值兜底为 30 秒。
  DWORD effectiveTimeout = timeoutMs >= 1000 ? timeoutMs : 30000;
@@ -160,7 +169,13 @@ HttpResponse HttpPost(const std::wstring& url,
  // 在 session 上也设置超时，WinHttpConnect 的 DNS/连接阶段才会遵守传入的超时。
  ::WinHttpSetTimeouts(hSession, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
 
- HINTERNET hConnect = ::WinHttpConnect(hSession, parts.host.c_str(), parts.port, 0);
+ // WinHTTP 要求 IPv6 字面量在 WinHttpConnect 中带方括号；ParseUrl 内部保存不带括号的 host。
+ std::wstring connectHost = parts.host;
+ if (connectHost.find(L':') != std::wstring::npos &&
+  (connectHost.empty() || connectHost.front() != L'[')) {
+  connectHost = L"[" + connectHost + L"]";
+ }
+ HINTERNET hConnect = ::WinHttpConnect(hSession, connectHost.c_str(), parts.port, 0);
  WinHttpHandleGuard connectGuard{&hConnect};
  if (!hConnect) {
  DWORD err = ::GetLastError();
@@ -297,15 +312,21 @@ HttpResponse HttpPost(const std::wstring& url,
  break;
  }
  if (available == 0) break;
- if (result.body.size() + available > kMaxResponseBytes) {
+ const size_t maxBody = kMaxResponseBytes;
+ if (result.body.size() >= maxBody) {
   result.error = L"响应体超过上限（16MB），已中止读取";
   readOk = false;
   break;
  }
+ const size_t remaining = maxBody - result.body.size();
+ // 同时防住 32 位 size_t 下 size + available 的回绕；available 再大也只读剩余额度。
+ const DWORD toRead = available > remaining
+  ? static_cast<DWORD>(remaining)
+  : available;
  try {
-  std::vector<char> chunk(available);
+  std::vector<char> chunk(toRead);
   DWORD read = 0;
-  if (!::WinHttpReadData(hRequest, chunk.data(), available, &read)) {
+  if (!::WinHttpReadData(hRequest, chunk.data(), toRead, &read)) {
    result.error = L"WinHttpReadData 失败, 错误码 " + std::to_wstring(::GetLastError());
    readOk = false;
    break;
@@ -317,6 +338,11 @@ HttpResponse HttpPost(const std::wstring& url,
    break;
   }
   result.body.append(chunk.data(), read);
+  if (read < toRead && result.body.size() >= maxBody) {
+   result.error = L"响应体超过上限（16MB），已中止读取";
+   readOk = false;
+   break;
+  }
  } catch (...) {
   // 请求已经发出，读响应时的内存异常也必须保留 requestMayHaveBeenBilled=true，
   // 不能让异常穿透到 QuotaGuard 触发误退款。

@@ -275,6 +275,9 @@ namespace
 				HDWP next = ::DeferWindowPos(hdwp, l.hwnd, nullptr, rc.left, rc.top, w, h,
 					SWP_NOZORDER | SWP_NOACTIVATE);
 				if (next) { hdwp = next; continue; }
+				// 批处理中途失败：先把此前成功的项应用掉，并清空句柄，避免继续使用失效句柄。
+				::EndDeferWindowPos(hdwp);
+				hdwp = nullptr;
 			}
 			::MoveWindow(l.hwnd, rc.left, rc.top, w, h, TRUE);
 		}
@@ -832,16 +835,21 @@ namespace
 
 		auto postError = [hwnd, generation](const std::wstring& msg) {
 			if (!hwnd) return;
+			SpeechErrorMsg* m = nullptr;
 			try
 			{
-				auto* m = new SpeechErrorMsg();
+				m = new SpeechErrorMsg();
 				m->generation = generation;
 				m->text = msg;
 				if (!::PostMessageW(hwnd, WM_APP_SPEECH_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(m)))
+				{
 					delete m;
+					m = nullptr;
+				}
 			}
 			catch (...)
 			{
+				delete m;
 				// 后台线程内存不足时不再抛异常终止进程；界面可由用户再次点击朗读/停止恢复。
 			}
 			};
@@ -2033,7 +2041,14 @@ namespace
 		switch (msg)
 		{
 		case WM_INITDIALOG:
-			OnInitMain(hwnd);
+			try
+			{
+				OnInitMain(hwnd);
+			}
+			catch (...)
+			{
+				SetStatus(hwnd, L"界面初始化时发生内存不足等异常，请重启 SpeakCraft。");
+			}
 			return TRUE;
 
 		case WM_SIZE:
@@ -2097,6 +2112,8 @@ namespace
 		case WM_COMMAND: {
 			int id = LOWORD(wp);
 			int code = HIWORD(wp);
+			try
+			{
 			if (id == IDCANCEL)
 			{
 				// Esc / 关闭类命令走与标题栏关闭相同的清理与“处理中禁止退出”逻辑。
@@ -2179,6 +2196,11 @@ namespace
 				DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_SETTINGS_DIALOG), hwnd,
 					SettingsDlgProc, 0);
 				UpdateUsage(hwnd);
+			}
+			}
+			catch (...)
+			{
+				SetStatus(hwnd, L"界面操作时发生内存不足等内部异常，请稍后重试。");
 			}
 			return TRUE;
 		}
@@ -2394,6 +2416,12 @@ namespace
 
 	void SaveSettings(HWND hwnd)
 	{
+		// 先在局部副本上收集并保存，全部完成后再一次性提交到全局状态；
+		// 避免读取控件/保存配置途中抛异常时把全局配置改到一半、用户点取消也无法回滚。
+		EvalConfig eval = g_eval;
+		LlmConfig llm = g_llm;
+		Limits limits = g_limits;
+
 		auto readTrim = [&](int id) -> std::wstring {
 			HWND ctl = GetDlgItem(hwnd, id);
 			if (!ctl) return L"";
@@ -2406,26 +2434,26 @@ namespace
 			return TrimWide(text);
 		};
 
-		g_eval.secretId = readTrim(IDC_EVAL_KEY_EDIT);
-		g_eval.secretKey = readTrim(IDC_EVAL_SECRET_EDIT);
-		g_eval.appId = readTrim(IDC_EVAL_APPID_EDIT);
-		g_eval.endpoint = readTrim(IDC_EVAL_ENDPOINT_EDIT);
-		if (g_eval.endpoint.empty()) g_eval.endpoint = L"soe.cloud.tencent.com";
+		eval.secretId = readTrim(IDC_EVAL_KEY_EDIT);
+		eval.secretKey = readTrim(IDC_EVAL_SECRET_EDIT);
+		eval.appId = readTrim(IDC_EVAL_APPID_EDIT);
+		eval.endpoint = readTrim(IDC_EVAL_ENDPOINT_EDIT);
+		if (eval.endpoint.empty()) eval.endpoint = L"soe.cloud.tencent.com";
 
-		g_llm.apiKey = readTrim(IDC_LLM_KEY_EDIT);
-		g_llm.endpoint = readTrim(IDC_LLM_ENDPOINT_EDIT);
-		if (g_llm.endpoint.empty())
+		llm.apiKey = readTrim(IDC_LLM_KEY_EDIT);
+		llm.endpoint = readTrim(IDC_LLM_ENDPOINT_EDIT);
+		if (llm.endpoint.empty())
 		{
-			g_llm.endpoint = L"https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+			llm.endpoint = L"https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
 		}
-		g_llm.model = readTrim(IDC_LLM_MODEL_EDIT);
-		if (g_llm.model.empty()) g_llm.model = L"qwen-omni-flash";
+		llm.model = readTrim(IDC_LLM_MODEL_EDIT);
+		if (llm.model.empty()) llm.model = L"qwen-omni-flash";
 
 		LRESULT idx = SendDlgItemMessageW(hwnd, IDC_LLM_MODELTYPE_COMBO, CB_GETCURSEL, 0, 0);
 		if (idx != CB_ERR)
 		{
 			auto data = SendDlgItemMessageW(hwnd, IDC_LLM_MODELTYPE_COMBO, CB_GETITEMDATA, idx, 0);
-			if (data) g_llm.modelType = reinterpret_cast<const wchar_t*>(data);
+			if (data && data != CB_ERR) llm.modelType = reinterpret_cast<const wchar_t*>(data);
 		}
 
 		// 评测与大模型超时分别配置，底层严格按此值执行（不再暗中强制 60/120 秒下限）。
@@ -2437,8 +2465,8 @@ namespace
 		if (llmTimeoutSec <= 0) llmTimeoutSec = 120;
 		if (llmTimeoutSec < 60) llmTimeoutSec = 60;
 		if (llmTimeoutSec > 300) llmTimeoutSec = 300;
-		g_eval.timeoutMs = evalTimeoutSec * 1000;
-		g_llm.timeoutMs = llmTimeoutSec * 1000;
+		eval.timeoutMs = evalTimeoutSec * 1000;
+		llm.timeoutMs = llmTimeoutSec * 1000;
 
 		int evalLimit = GetDlgItemInt(hwnd, IDC_EVAL_LIMIT_EDIT, nullptr, FALSE);
 		int llmLimit = GetDlgItemInt(hwnd, IDC_LLM_LIMIT_EDIT, nullptr, FALSE);
@@ -2446,10 +2474,13 @@ namespace
 		if (llmLimit <= 0) llmLimit = 50;
 		if (evalLimit > 10000) evalLimit = 10000;
 		if (llmLimit > 10000) llmLimit = 10000;
-		g_limits.dailyEvalLimit = evalLimit;
-		g_limits.dailyLlmLimit = llmLimit;
+		limits.dailyEvalLimit = evalLimit;
+		limits.dailyLlmLimit = llmLimit;
 
-		bool saved = SaveConfig(g_eval, g_llm, g_limits);
+		const bool saved = SaveConfig(eval, llm, limits);
+		g_eval = std::move(eval);
+		g_llm = std::move(llm);
+		g_limits = limits;
 		if (saved)
 		{
 			if (ConfigHasDecryptFailure())
@@ -2474,6 +2505,8 @@ namespace
 		switch (msg)
 		{
 		case WM_INITDIALOG: {
+			try
+			{
 			SetDlgItemTextW(hwnd, IDC_EVAL_KEY_EDIT, g_eval.secretId.c_str());
 			SetDlgItemTextW(hwnd, IDC_EVAL_SECRET_EDIT, g_eval.secretKey.c_str());
 			SetDlgItemTextW(hwnd, IDC_EVAL_APPID_EDIT, g_eval.appId.c_str());
@@ -2505,6 +2538,11 @@ namespace
 				usage = L"部分密钥无法解密，请重新填写；留空保存不会覆盖原密文。\r\n" + usage;
 			}
 			SetDlgItemTextW(hwnd, IDC_USAGE_SETTINGS_STATIC, usage.c_str());
+			}
+			catch (...)
+			{
+				SetDlgItemTextW(hwnd, IDC_USAGE_SETTINGS_STATIC, L"读取用量失败（内存不足或内部异常）。");
+			}
 			return TRUE;
 		}
 

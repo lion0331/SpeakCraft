@@ -163,40 +163,80 @@ std::wstring GetIniString(const wchar_t* section, const wchar_t* key, const std:
  }
 }
 
-int GetIniInt(const wchar_t* section, const wchar_t* key, int def) {
- // 不能直接把 GetPrivateProfileIntW 的 UINT 强转成 int：超大计数会变负，
- // 随后配额统计会把它当成 0 而绕过当日上限。这里按十进制解析并做饱和/范围检查。
+enum class IniIntState {
+ Missing,
+ Invalid,
+ Value
+};
+
+// 区分“键不存在”和“键存在但内容损坏”，配额路径必须把两者分开处理。
+IniIntState ReadIniIntValue(const wchar_t* section, const wchar_t* key, int& out) {
+ // 用带控制字符的哨兵默认值区分“键不存在”和“键存在但为空值”。
+ static const wchar_t kMissing[] = L"\x1F__SPEAKCRAFT_INI_MISSING__";
  wchar_t buf[128] = {};
- const DWORD n = ::GetPrivateProfileStringW(section, key, L"", buf, 128, GetIniPath().c_str());
- if (n == 0) return def;
+ const DWORD n = ::GetPrivateProfileStringW(section, key, kMissing, buf, 128, GetIniPath().c_str());
+ if (n == 0) return IniIntState::Invalid; // 键存在但为空，或 API 读取失败
+ if (n == static_cast<DWORD>(std::wcslen(kMissing)) && std::wcscmp(buf, kMissing) == 0) {
+  return IniIntState::Missing;
+ }
  if (n >= 127) {
   std::wstring tooLong(buf, 127);
   tooLong = Trim(tooLong);
-  return (!tooLong.empty() && tooLong.front() == L'-') ? INT_MIN : INT_MAX;
+  if (tooLong.empty()) return IniIntState::Invalid;
+  out = (!tooLong.empty() && tooLong.front() == L'-') ? INT_MIN : INT_MAX;
+  return IniIntState::Value;
  }
  std::wstring text = Trim(std::wstring(buf, n));
- if (text.empty()) return def;
+ if (text.empty()) return IniIntState::Invalid;
  errno = 0;
  wchar_t* end = nullptr;
  const long long v = std::wcstoll(text.c_str(), &end, 10);
- if (!end || end == text.c_str() || *end != L'\0') return def;
+ if (!end || end == text.c_str() || *end != L'\0') return IniIntState::Invalid;
  if (errno == ERANGE) {
-  // 超出 long long 的极端值同样按饱和处理，绝不能回退成 0 绕过配额。
-  return (!text.empty() && text.front() == L'-') ? INT_MIN : INT_MAX;
+  out = (!text.empty() && text.front() == L'-') ? INT_MIN : INT_MAX;
+  return IniIntState::Value;
  }
- if (v > INT_MAX) return INT_MAX;
- if (v < INT_MIN) return INT_MIN;
- return static_cast<int>(v);
+ if (v > INT_MAX) out = INT_MAX;
+ else if (v < INT_MIN) out = INT_MIN;
+ else out = static_cast<int>(v);
+ return IniIntState::Value;
+}
+
+int GetIniInt(const wchar_t* section, const wchar_t* key, int def) {
+ // 不能直接把 GetPrivateProfileIntW 的 UINT 强转成 int：超大计数会变负，
+ // 随后配额统计会把它当成 0 而绕过当日上限。这里按十进制解析并做饱和/范围检查。
+ int value = 0;
+ if (ReadIniIntValue(section, key, value) == IniIntState::Value) return value;
+ return def;
+}
+
+bool ReadQuotaCount(const wchar_t* key, int& out) {
+ int value = 0;
+ if (ReadIniIntValue(L"usage", key, value) != IniIntState::Value) return false;
+ if (value < 0) return false;
+ out = value;
+ return true;
+}
+
+void FlushIniCache(const std::wstring& path) {
+ // best-effort 刷新 profile 缓存，减少多实例之间读取到旧配额计数的窗口。
+ ::WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
 }
 
 bool SetIniString(const wchar_t* section, const wchar_t* key, const std::wstring& value) {
- return ::WritePrivateProfileStringW(section, key, Trim(value).c_str(), GetIniPath().c_str()) != FALSE;
+ const std::wstring path = GetIniPath();
+ if (::WritePrivateProfileStringW(section, key, Trim(value).c_str(), path.c_str()) == FALSE) return false;
+ FlushIniCache(path);
+ return true;
 }
 
 bool SetIniInt(const wchar_t* section, const wchar_t* key, int value) {
  wchar_t buf[32] = {};
  _snwprintf_s(buf, _TRUNCATE, L"%d", value);
- return ::WritePrivateProfileStringW(section, key, buf, GetIniPath().c_str()) != FALSE;
+ const std::wstring path = GetIniPath();
+ if (::WritePrivateProfileStringW(section, key, buf, path.c_str()) == FALSE) return false;
+ FlushIniCache(path);
+ return true;
 }
 
 std::wstring TodayString() {
@@ -354,8 +394,9 @@ QuotaStatus TryConsumeEval(int dailyLimit) {
  ScopedQuotaLock lock;
  if (!lock.Locked() || !ResetUsageIfNeeded()) return QuotaStatus::WriteFailed;
  int limit = SafeLimit(dailyLimit, 200);
- int used = GetIniInt(L"usage", L"eval_count", 0);
- if (used < 0) return QuotaStatus::WriteFailed;
+ int used = 0;
+ // 损坏/空/缺失的计数绝不能回退成 0，否则一次半写入就会重置当日额度。
+ if (!ReadQuotaCount(L"eval_count", used)) return QuotaStatus::WriteFailed;
  if (used >= limit) return QuotaStatus::LimitReached;
  if (used >= 0x7FFFFFFF) return QuotaStatus::WriteFailed;
  if (!SetIniInt(L"usage", L"eval_count", used + 1)) return QuotaStatus::WriteFailed;
@@ -366,8 +407,8 @@ QuotaStatus TryConsumeLlm(int dailyLimit) {
  ScopedQuotaLock lock;
  if (!lock.Locked() || !ResetUsageIfNeeded()) return QuotaStatus::WriteFailed;
  int limit = SafeLimit(dailyLimit, 50);
- int used = GetIniInt(L"usage", L"llm_count", 0);
- if (used < 0) return QuotaStatus::WriteFailed;
+ int used = 0;
+ if (!ReadQuotaCount(L"llm_count", used)) return QuotaStatus::WriteFailed;
  if (used >= limit) return QuotaStatus::LimitReached;
  if (used >= 0x7FFFFFFF) return QuotaStatus::WriteFailed;
  if (!SetIniInt(L"usage", L"llm_count", used + 1)) return QuotaStatus::WriteFailed;
@@ -377,29 +418,31 @@ QuotaStatus TryConsumeLlm(int dailyLimit) {
 void RefundEval() {
  ScopedQuotaLock lock;
  if (!lock.Locked() || !ResetUsageIfNeeded()) return;
- int used = GetIniInt(L"usage", L"eval_count", 0);
+ int used = 0;
+ if (!ReadQuotaCount(L"eval_count", used)) return;
  if (used > 0) SetIniInt(L"usage", L"eval_count", used - 1);
 }
 
 void RefundLlm() {
  ScopedQuotaLock lock;
  if (!lock.Locked() || !ResetUsageIfNeeded()) return;
- int used = GetIniInt(L"usage", L"llm_count", 0);
+ int used = 0;
+ if (!ReadQuotaCount(L"llm_count", used)) return;
  if (used > 0) SetIniInt(L"usage", L"llm_count", used - 1);
 }
 
 int GetEvalUsedToday() {
  ScopedQuotaLock lock;
  if (lock.Locked()) ResetUsageIfNeeded();
- int used = GetIniInt(L"usage", L"eval_count", 0);
- return used < 0 ? 0 : used;
+ int used = 0;
+ return ReadQuotaCount(L"eval_count", used) ? used : 0;
 }
 
 int GetLlmUsedToday() {
  ScopedQuotaLock lock;
  if (lock.Locked()) ResetUsageIfNeeded();
- int used = GetIniInt(L"usage", L"llm_count", 0);
- return used < 0 ? 0 : used;
+ int used = 0;
+ return ReadQuotaCount(L"llm_count", used) ? used : 0;
 }
 
 bool ConfigHasDecryptFailure() {
@@ -417,11 +460,9 @@ std::wstring GetUsageText(const Limits& limits) {
  {
   ScopedQuotaLock lock;
   if (lock.Locked()) ResetUsageIfNeeded();
-  evalUsed = GetIniInt(L"usage", L"eval_count", 0);
-  llmUsed = GetIniInt(L"usage", L"llm_count", 0);
+  if (!ReadQuotaCount(L"eval_count", evalUsed)) evalUsed = 0;
+  if (!ReadQuotaCount(L"llm_count", llmUsed)) llmUsed = 0;
  }
- if (evalUsed < 0) evalUsed = 0;
- if (llmUsed < 0) llmUsed = 0;
  wchar_t buf[160] = {};
  _snwprintf_s(buf, _TRUNCATE, L"评测 %d/%d · 大模型 %d/%d",
   evalUsed, limits.dailyEvalLimit, llmUsed, limits.dailyLlmLimit);

@@ -81,8 +81,11 @@ bool IsInsecureRemoteUrl(const std::wstring& url) {
  std::wstring lower = ToLower(url);
  if (lower.rfind(L"http://", 0) != 0) return false;
  std::wstring hostPort = lower.substr(7);
- size_t slash = hostPort.find_first_of(L"/?");
- if (slash != std::wstring::npos) hostPort = hostPort.substr(0, slash);
+ // 与 ParseUrl 保持一致：fragment/query/path 都不属于 host:port。
+ // 必须先截掉 # 再处理 userinfo，否则 http://evil.com#@localhost 会把 @localhost
+ // 误当成 userinfo，把真实主机误判成 localhost。
+ size_t end = hostPort.find_first_of(L"/?#");
+ if (end != std::wstring::npos) hostPort = hostPort.substr(0, end);
  // 与 HttpPost/ParseUrl 的解析规则保持一致：先去掉 userinfo，再判断真实主机。
  // 否则 http://localhost:80@evil.com 会被误判为本机地址而允许明文发送 API Key。
  size_t at = hostPort.rfind(L'@');
