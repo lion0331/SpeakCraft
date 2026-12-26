@@ -168,9 +168,11 @@ HttpResponse HttpPost(const std::wstring& url,
  ::WinHttpSetTimeouts(hRequest, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
 
  // 启用 WinHTTP 自动解压（Win8.1+），防止代理/服务端返回 gzip/deflate 响应时把压缩数据交给 JSON 解析。
+ bool decompressionEnabled = false;
  {
   DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
-  ::WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+  decompressionEnabled = ::WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION,
+   &decompression, sizeof(decompression)) != FALSE;
  }
 
  // 逐个添加调用方提供的请求头；Host 由 WinHTTP 根据连接主机生成，调用方若显式传入则覆盖。
@@ -278,24 +280,32 @@ HttpResponse HttpPost(const std::wstring& url,
  }
  if (available == 0) break;
  if (result.body.size() + available > kMaxResponseBytes) {
- result.error = L"响应体超过上限（16MB），已中止读取";
- readOk = false;
- break;
+  result.error = L"响应体超过上限（16MB），已中止读取";
+  readOk = false;
+  break;
  }
- std::vector<char> chunk(available);
- DWORD read = 0;
- if (!::WinHttpReadData(hRequest, chunk.data(), available, &read)) {
- result.error = L"WinHttpReadData 失败, 错误码 " + std::to_wstring(::GetLastError());
- readOk = false;
- break;
+ try {
+  std::vector<char> chunk(available);
+  DWORD read = 0;
+  if (!::WinHttpReadData(hRequest, chunk.data(), available, &read)) {
+   result.error = L"WinHttpReadData 失败, 错误码 " + std::to_wstring(::GetLastError());
+   readOk = false;
+   break;
+  }
+  if (read == 0)
+  {
+   result.error = L"读取响应中断（WinHttpReadData 返回 0 字节）";
+   readOk = false;
+   break;
+  }
+  result.body.append(chunk.data(), read);
+ } catch (...) {
+  // 请求已经发出，读响应时的内存异常也必须保留 requestMayHaveBeenBilled=true，
+  // 不能让异常穿透到 QuotaGuard 触发误退款。
+  result.error = L"读取响应时内存分配失败";
+  readOk = false;
+  break;
  }
- if (read == 0)
- {
- result.error = L"读取响应中断（WinHttpReadData 返回 0 字节）";
- readOk = false;
- break;
- }
- result.body.append(chunk.data(), read);
  } while (available > 0);
 
  if (!readOk) {
@@ -306,13 +316,17 @@ HttpResponse HttpPost(const std::wstring& url,
  }
 
  // 若响应带有 Content-Length 且不是压缩编码，校验是否已读取完整。
- if (hasContentLength && !encodedResponse && result.body.size() < static_cast<size_t>(contentLength)) {
- result.error = L"响应体不完整: 已接收 " + std::to_wstring(result.body.size()) +
-  L" 字节, 应为 " + std::to_wstring(contentLength) + L" 字节";
- ::WinHttpCloseHandle(hRequest);
- ::WinHttpCloseHandle(hConnect);
- ::WinHttpCloseHandle(hSession);
- return result;
+ // 注意：WinHTTP 自动解压后可能移除 Content-Encoding 头，此时无法再从头部区分是否压缩过；
+ // 对已启用自动解压且已有非空响应体的情况不再仅凭 Content-Length 拒绝，避免误杀合法 gzip 响应。
+ // 真正截断的 JSON 会在上层解析时报错；未压缩响应仍保留完整性保护。
+ if (hasContentLength && !encodedResponse && result.body.size() < static_cast<size_t>(contentLength) &&
+     !(decompressionEnabled && !result.body.empty())) {
+  result.error = L"响应体不完整: 已接收 " + std::to_wstring(result.body.size()) +
+   L" 字节, 应为 " + std::to_wstring(contentLength) + L" 字节";
+  ::WinHttpCloseHandle(hRequest);
+  ::WinHttpCloseHandle(hConnect);
+  ::WinHttpCloseHandle(hSession);
+  return result;
  }
 
  result.ok = true;

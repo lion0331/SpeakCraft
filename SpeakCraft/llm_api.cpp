@@ -179,6 +179,10 @@ bool ParseCompletionResponse(const HttpResponse& http, const std::wstring& label
  result.error = label + L"响应解析失败: " + nlohmann::utf8_to_wide(ex.what());
  if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
  return false;
+ } catch (...) {
+ result.error = label + L"响应解析失败: 未知异常";
+ if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
+ return false;
  }
 }
 
@@ -235,13 +239,17 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
  const std::string& audioBase64,
  const std::vector<std::wstring>& history) {
  LlmResult result;
+ if (cfg.apiKey.empty()) {
+ result.error = L"大模型 API Key 未配置，请到“设置”中填写";
+ return result;
+ }
+ if (cfg.model.empty()) {
+ result.error = L"大模型名称未配置";
+ return result;
+ }
  if (DetectModelKind(cfg) != LlmModelKind::Multimodal) {
  result.error = L"当前配置的模型不是多模态模型，无法进行音频对话。"
  L"请在设置中将模型类型改为“多模态”，或改用 qwen-omni 等音频模型。";
- return result;
- }
- if (cfg.apiKey.empty()) {
- result.error = L"大模型 API Key 未配置，请到“设置”中填写";
  return result;
  }
  if (audioBase64.empty()) {

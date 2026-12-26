@@ -50,6 +50,15 @@ namespace
   return res;
  }
 
+ // 按 UTF-8 字符边界截取前缀，避免把中文等多字节字符从中间切断后变成替换符。
+ std::string Utf8Prefix(const std::string& s, size_t maxBytes)
+ {
+  if (s.size() <= maxBytes) return s;
+  size_t n = maxBytes;
+  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+  return s.substr(0, n);
+ }
+
  std::string UrlEncode(const std::string& s)
  {
   std::ostringstream oss;
@@ -576,8 +585,20 @@ namespace
       }
       else
       {
-       while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
-       nextIsKey = q < s_.size() && s_[q] == ':';
+       // 旧版非标准 result 的字段名都是 PascalCase（Word/Tag/PronAccuracy 等）。
+       // 只有像字段名（首字母大写或下划线开头）的 token 才可能是下一条 key；
+       // `{Text: foo:bar Tag:0}` 里小写的 foo:bar 是带冒号的值，不能把 Text 误判为空。
+       const unsigned char first = static_cast<unsigned char>(s_[p]);
+       const bool keyLike = std::isupper(first) || first == '_';
+       if (keyLike)
+       {
+        while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
+        nextIsKey = q < s_.size() && s_[q] == ':';
+       }
+       else
+       {
+        nextIsKey = false;
+       }
       }
      }
      else
@@ -717,7 +738,9 @@ namespace
   }
   catch (...)
   {
-   // 忽略无法解析或尚未接收完整的帧。
+   // 记录损坏帧，后续若始终没有合法 result，用户能看到更具体的解析错误；若后面还有合法帧会覆盖该标记。
+   state.resultParseError = true;
+   if (state.error.empty()) state.error = L"评测结果解析失败（服务端返回了无法解析的 JSON 帧）";
   }
  }
 
@@ -757,11 +780,26 @@ namespace
    }
    catch (...)
    {
-    detail += L"，响应：" + Utf8ToWide(body.substr(0, 256));
+    detail += L"，响应：" + Utf8ToWide(Utf8Prefix(body, 256));
    }
   }
   return L"WebSocket 握手失败（" + detail + L"）";
  }
+
+ // 异常展开时也保证关闭 WinHTTP 句柄；析构顺序按“先 WebSocket、再 request/connect/session”。
+ struct WinHttpHandleGuard
+ {
+  HINTERNET* handle = nullptr;
+  bool webSocket = false;
+  ~WinHttpHandleGuard()
+  {
+   if (!handle || !*handle) return;
+   if (webSocket)
+    ::WinHttpWebSocketClose(*handle, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+   ::WinHttpCloseHandle(*handle);
+   *handle = nullptr;
+  }
+ };
 
  EvalResult SoeWebSocketEvaluate(const std::wstring& host,
                                  const std::wstring& pathAndQuery,
@@ -775,6 +813,11 @@ namespace
   HINTERNET hConnect = nullptr;
   HINTERNET hRequest = nullptr;
   HINTERNET hWebSocket = nullptr;
+  // 按声明逆序析构：webSocketGuard -> requestGuard -> connectGuard -> sessionGuard。
+  WinHttpHandleGuard sessionGuard{&hSession, false};
+  WinHttpHandleGuard connectGuard{&hConnect, false};
+  WinHttpHandleGuard requestGuard{&hRequest, false};
+  WinHttpHandleGuard webSocketGuard{&hWebSocket, true};
   SoeReceiveState rx; // 提前声明，避免 goto cleanup 跳过带非平凡构造的局部对象
   std::string pendingText; // 握手阶段已收到但尚未拼成完整 JSON 的后续文本
 
@@ -1054,14 +1097,7 @@ namespace
   }
 
 cleanup:
-  if (hWebSocket)
-  {
-   ::WinHttpWebSocketClose(hWebSocket, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-   ::WinHttpCloseHandle(hWebSocket);
-  }
-  if (hRequest) ::WinHttpCloseHandle(hRequest);
-  if (hConnect) ::WinHttpCloseHandle(hConnect);
-  if (hSession) ::WinHttpCloseHandle(hSession);
+  // 句柄由 WinHttpHandleGuard 在 return 时按依赖顺序关闭（含异常路径）。
   return res;
  }
 

@@ -88,7 +88,7 @@ namespace
 	struct SpeechPlayParams
 	{
 		HWND hwnd = nullptr;
-		std::vector<uint8_t> wav;
+		std::wstring text;
 		HANDLE stopEvent = nullptr;
 		unsigned generation = 0;
 	};
@@ -406,28 +406,7 @@ namespace
 			}
 		}
 
-		// 用 SAPI 合成到内存 WAV，再对 PCM 做峰值归一化放大。
-		// 直接走 SAPI 默认输出时音量上限固定为 100，部分系统语音/驱动下偏小；
-		// 自己放 PCM 可以把峰值提升到约 -1dBFS，明显更响且不破音。
-		std::vector<uint8_t> wav;
-		std::wstring synthErr;
-		if (!SynthesizeSpeechToWav(text, wav, synthErr))
-		{
-			if (hwnd)
-			{
-				SetStatus(hwnd, L"朗读失败：" + synthErr);
-			}
-			return;
-		}
-
-		WavInfo wi;
-		if (!ParseWavData(wav, wi))
-		{
-			if (hwnd) SetStatus(hwnd, L"朗读失败：语音合成返回的音频格式无效。");
-			return;
-		}
-		AmplifySpeechWav(wav, wi);
-
+		// SAPI 合成和峰值归一化放大都放到朗读线程里做，避免长句或语音驱动慢时冻结主界面。
 		if (!g_speechStopEvent)
 		{
 			g_speechStopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -441,7 +420,7 @@ namespace
 
 		auto* p = new SpeechPlayParams();
 		p->hwnd = hwnd;
-		p->wav = std::move(wav);
+		p->text = text;
 		p->stopEvent = g_speechStopEvent;
 		p->generation = ++g_speechGeneration;
 		g_speechThread = ::CreateThread(nullptr, 0, SpeechPlayThread, p, 0, nullptr);
@@ -456,7 +435,7 @@ namespace
 		if (hwnd)
 		{
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"停止朗读");
-			SetStatus(hwnd, L"正在朗读示范…（再次点击可停止）");
+			SetStatus(hwnd, L"正在准备朗读示范…（再次点击可停止）");
 		}
 	}
 
@@ -779,28 +758,62 @@ namespace
 		}
 	}
 
+	struct CoInitGuard
+	{
+		bool initialized = false;
+		explicit CoInitGuard(DWORD flags = COINIT_APARTMENTTHREADED)
+		{
+			initialized = SUCCEEDED(::CoInitializeEx(nullptr, flags));
+		}
+		~CoInitGuard()
+		{
+			if (initialized) ::CoUninitialize();
+		}
+	};
+
 	DWORD WINAPI SpeechPlayThread(LPVOID lp)
 	{
 		auto* p = static_cast<SpeechPlayParams*>(lp);
 		HWND hwnd = p->hwnd;
-		std::vector<uint8_t> wav = std::move(p->wav);
+		std::wstring text = std::move(p->text);
 		HANDLE stopEvent = p->stopEvent;
 		const unsigned generation = p->generation;
 		delete p;
 
-		auto postError = [hwnd, generation](const wchar_t* msg) {
+		auto postError = [hwnd, generation](const std::wstring& msg) {
 			auto* m = new SpeechErrorMsg();
 			m->generation = generation;
 			m->text = msg;
 			PostMessageW(hwnd, WM_APP_SPEECH_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(m));
 			};
 
+		auto stopRequested = [stopEvent]() {
+			return stopEvent && ::WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0;
+			};
+
+		// 朗读线程自己初始化 COM，才能在后台调用 SAPI 合成而不占用 UI 线程。
+		CoInitGuard comGuard;
+		if (stopRequested()) return 0;
+
+		// 用 SAPI 合成到内存 WAV，再对 PCM 做峰值归一化放大。
+		// 直接走 SAPI 默认输出时音量上限固定为 100，部分系统语音/驱动下偏小；
+		// 自己放 PCM 可以把峰值提升到约 -1dBFS，明显更响且不破音。
+		std::vector<uint8_t> wav;
+		std::wstring synthErr;
+		if (!SynthesizeSpeechToWav(text, wav, synthErr))
+		{
+			if (!stopRequested()) postError(L"朗读失败：" + synthErr);
+			return 0;
+		}
+		if (stopRequested()) return 0;
+
 		WavInfo wi;
 		if (wav.size() <= 44 || !ParseWavData(wav, wi))
 		{
-			postError(L"朗读失败：合成音频无效。");
+			postError(L"朗读失败：语音合成返回的音频格式无效。");
 			return 0;
 		}
+		AmplifySpeechWav(wav, wi);
 
 		HWAVEOUT hWaveOut = nullptr;
 		MMRESULT mmr = ::waveOutOpen(&hWaveOut, WAVE_MAPPER, &wi.wf, 0, 0, CALLBACK_NULL);
@@ -1589,6 +1602,14 @@ namespace
 
 		if (!g_recorder.IsRecording())
 		{
+			// 15 秒自动停止后，录音线程可能已经把 m_recording 置 0，但 100ms 定时器还没来得及收尾。
+			// 此时点击按钮必须执行 FinalizeRecording，不能直接开始新录音把刚录好的 WAV 覆盖掉。
+			if (g_recordStartTick != 0)
+			{
+				FinalizeRecording(hwnd);
+				return;
+			}
+
 			// 开始新录音前，先停止朗读示范和旧录音播放，避免把扬声器声音录进去或声音叠加。
 			if (g_speaking || g_speechThread)
 			{

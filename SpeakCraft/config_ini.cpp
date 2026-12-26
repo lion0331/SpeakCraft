@@ -49,7 +49,7 @@ public:
    ::CloseHandle(m_mutex);
   }
  }
- bool Locked() const { return !m_mutex || m_locked; }
+ bool Locked() const { return m_mutex != nullptr && m_locked; }
 private:
  HANDLE m_mutex = nullptr;
  bool m_locked = false;
@@ -163,10 +163,11 @@ bool ResetUsageIfNeeded() {
  std::wstring stored = GetIniString(L"usage", L"last_date", L"");
  if (stored == today) return true;
  // 三个写入都成功才算完成跨日清零；否则让上层报告写入失败，而不是继续读旧计数。
- // 先清零计数、最后写日期：即使中途失败，下次仍会重新执行清零，不会把旧计数带到新的一天。
+ // 先清零计数、最后写日期：只有两个计数都清零成功才写日期，
+ // 避免中途失败却把日期写成今天，导致旧计数被当成今天的计数沿用一整天。
  bool ok = SetIniInt(L"usage", L"eval_count", 0);
  ok = SetIniInt(L"usage", L"llm_count", 0) && ok;
- ok = SetIniString(L"usage", L"last_date", today) && ok;
+ if (ok) ok = SetIniString(L"usage", L"last_date", today);
  return ok;
 }
 
@@ -247,6 +248,10 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
  if (!skipSecretId && !ProtectSecret(eval.secretId, storedSecretId)) return false;
  if (!skipSecretKey && !ProtectSecret(eval.secretKey, storedSecretKey)) return false;
  if (!skipLlmKey && !ProtectSecret(llm.apiKey, storedLlmKey)) return false;
+
+ // 与额度计数共用同一把跨进程锁，避免设置保存与另一实例的 TryConsume*/Refund* 读写 INI 相互覆盖。
+ ScopedQuotaLock lock;
+ if (!lock.Locked()) return false;
 
  bool ok = true;
  auto apply = [&ok](bool result) -> bool {
