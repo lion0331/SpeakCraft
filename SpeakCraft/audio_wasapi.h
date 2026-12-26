@@ -43,4 +43,6 @@ private:
     // 线程只持有 SharedState 的引用，不再访问 WasapiRecorder 对象本身；
     // 即使极端情况下析构走了 TerminateThread 兜底，也不会出现线程访问已析构 this 的释放后使用。
     std::shared_ptr<SharedState> m_state;
+    // 仅用于 m_state 尚未创建成功时的初始化错误，避免共享状态分配失败后 LastError 为空。
+    std::wstring m_initError;
 };

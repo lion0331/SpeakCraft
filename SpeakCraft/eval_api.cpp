@@ -476,14 +476,8 @@ namespace
    if (!w.is_object()) continue;
    double v = 0.0;
    if (ReadNumber(w, "PronAccuracy", v) || ReadNumber(w, "PronFluency", v) ||
-       ReadNumber(w, "PronCompletion", v))
+       ReadNumber(w, "PronCompletion", v) || ReadNumber(w, "SuggestedScore", v))
     return true;
-   if (w.contains("Word"))
-   {
-    const auto& word = w["Word"];
-    if (word.is_number()) return true;
-    if (word.is_string() && !word.get<std::string>().empty()) return true;
-   }
   }
   return false;
  }
@@ -1083,7 +1077,7 @@ namespace
    goto cleanup;
   }
 
-  // WinHTTP 要求 IPv6 字面量在 WinHttpConnect 中带方括号；签名和 Host 仍使用不带括号的主机名。
+  // WinHTTP 要求 IPv6 字面量在 WinHttpConnect 中带方括号；签名原文在 EvaluateSpeech 中也使用带方括号形式。
   hConnect = ::WinHttpConnect(hSession,
                                (host.find(L':') != std::wstring::npos &&
                                 (host.empty() || host.front() != L'['))
@@ -1270,7 +1264,8 @@ namespace
    }
   }
 
-  if (!rx.finalSeen)
+  // 一旦已经拿到评测结果或 final，不要再发送音频；否则会重复提交并等待可能不会到来的最终帧。
+  if (!rx.finalSeen && !rx.hasResult)
   {
    // 录音识别模式（rec_mode=1）要求把整段音频作为一个 binary message 一次性发送。
    // 官方 SDK 也是直接发送完整音频；不要拆成多条消息，否则可能触发 4000/4011 错误。
@@ -1497,8 +1492,12 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
   return res;
  }
  std::string host = WideToUtf8(hostW);
- // 默认 443 端口时签名 host 不含端口；自定义非 443 端口按标准 HTTP Host 头带上 :port，
- // 避免服务端按 Host 头（含端口）验签时与不含端口的签名原文不一致。
+ // 默认 443 端口时签名 host 不含端口；自定义非 443 端口按标准 HTTP Host 头带上 :port。
+ // IPv6 字面量在 Host 头（以及签名原文）中必须带方括号，避免与 WinHTTP 实际发送的 Host 不一致。
+ if (host.find(':') != std::string::npos && (host.empty() || host.front() != '['))
+ {
+  host = "[" + host + "]";
+ }
  if (evalPort != INTERNET_DEFAULT_HTTPS_PORT)
  {
   host += ":" + std::to_string(evalPort);

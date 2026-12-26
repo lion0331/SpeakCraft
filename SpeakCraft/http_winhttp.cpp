@@ -184,6 +184,7 @@ HttpResponse HttpPost(const std::wstring& url,
 
  // 仅在“请求确定尚未发出”的网络层失败上重试；请求发出后的任何失败不重试，
  // 避免大模型请求已被服务端处理并计费、客户端又重复提交。
+ std::wstring lastError;
  for (int attempt = 1; attempt <= 3; ++attempt) {
  result = HttpResponse{};
  try {
@@ -201,7 +202,7 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hSession) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpOpen 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsRetryableFailure(err)) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err)) { lastError = result.error; ::Sleep(600 * attempt); continue; }
  return result;
  }
  // 在 session 上也设置超时，WinHttpConnect 的 DNS/连接阶段才会遵守传入的超时。
@@ -221,7 +222,7 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hConnect) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpConnect 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsRetryableFailure(err)) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err)) { lastError = result.error; ::Sleep(600 * attempt); continue; }
  return result;
  }
 
@@ -237,7 +238,7 @@ HttpResponse HttpPost(const std::wstring& url,
  if (!hRequest) {
  DWORD err = ::GetLastError();
  result.error = L"WinHttpOpenRequest 失败, 错误码 " + std::to_wstring(err);
- if (attempt < 3 && IsRetryableFailure(err)) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err)) { lastError = result.error; ::Sleep(600 * attempt); continue; }
  return result;
  }
 
@@ -284,6 +285,10 @@ HttpResponse HttpPost(const std::wstring& url,
  }
  }
 
+ if (static_cast<unsigned long long>(body.size()) > 0xFFFFFFFFull) {
+ result.error = L"请求体过大，无法发送";
+ return result;
+ }
  BOOL sent = ::WinHttpSendRequest(hRequest,
  WINHTTP_NO_ADDITIONAL_HEADERS,
  0,
@@ -295,7 +300,7 @@ HttpResponse HttpPost(const std::wstring& url,
  DWORD err = ::GetLastError();
  result.error = L"WinHttpSendRequest 失败, 错误码 " + std::to_wstring(err);
  // 连接阶段失败可重试；明确属于预发送的失败才可视为未计费，其余发送阶段错误（超时/连接中断等）请求可能已到达服务端，按可能计费处理。
- if (attempt < 3 && IsRetryableFailure(err)) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsRetryableFailure(err)) { lastError = result.error; ::Sleep(600 * attempt); continue; }
  result.requestMayHaveBeenBilled = !IsPreSendFailure(err);
  return result;
  }
@@ -429,6 +434,6 @@ HttpResponse HttpPost(const std::wstring& url,
  }
  }
 
- result.error = L"网络请求失败";
+ result.error = lastError.empty() ? L"网络请求失败" : lastError;
  return result;
 }

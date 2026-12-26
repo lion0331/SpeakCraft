@@ -82,6 +82,7 @@ bool ProtectSecret(const std::wstring& plain, std::wstring& protectedOut) {
  protectedOut.clear();
  if (plain.empty()) return true; // 空值允许保存为空，表示清除密钥
  std::string utf8 = WideToUtf8Local(plain);
+ if (utf8.empty() || utf8.size() > 0xFFFFFFFFull) return false; // 非空口令转换失败/过大时不能静默写成空密文
  DATA_BLOB inBlob = {};
  inBlob.pbData = reinterpret_cast<BYTE*>(utf8.data());
  inBlob.cbData = static_cast<DWORD>(utf8.size());
@@ -459,6 +460,10 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
  bool clearSecretKey = false;
  bool clearLlmKey = false;
  const bool tempWritten = writeAllTo(tempPath, false, clearSecretId, clearSecretKey, clearLlmKey);
+ if (!tempWritten) {
+  ::DeleteFileW(tempPath.c_str());
+  return false; // 临时副本写入失败不能回退到直接改正式 INI，否则原子保存保证失效
+ }
  bool moved = false;
  if (tempWritten) {
   FlushIniCache(tempPath);

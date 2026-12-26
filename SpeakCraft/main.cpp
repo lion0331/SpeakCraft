@@ -609,12 +609,18 @@ namespace
 				return false;
 			}
 		}
+		// 每个完整采样帧必须占 nBlockAlign 字节；尾部残留半帧说明 WAV 已损坏。
+		if (info.dataSize % info.wf.nBlockAlign != 0) return false;
+		const uint64_t expectedByteRate =
+			static_cast<uint64_t>(info.wf.nSamplesPerSec) * info.wf.nBlockAlign;
+		if (expectedByteRate == 0 || expectedByteRate > 0xFFFFFFFFull) return false;
 		if (info.wf.nAvgBytesPerSec == 0)
 		{
-			const uint64_t expectedByteRate =
-				static_cast<uint64_t>(info.wf.nSamplesPerSec) * info.wf.nBlockAlign;
-			info.wf.nAvgBytesPerSec = expectedByteRate > 0xFFFFFFFFull
-				? 0xFFFFFFFFul : static_cast<DWORD>(expectedByteRate);
+			info.wf.nAvgBytesPerSec = static_cast<DWORD>(expectedByteRate);
+		}
+		else if (info.wf.nAvgBytesPerSec != expectedByteRate)
+		{
+			return false;
 		}
 		return info.dataOffset + info.dataSize <= wav.size();
 	}
@@ -875,6 +881,40 @@ namespace
 		}
 	};
 
+	// 安全结束 waveOut：先确保已准备/正在播放的缓冲区归还，再关闭设备，避免线程退出后音频驱动仍引用栈上的 WAVEHDR/PCM。
+	MMRESULT CloseWaveOutSafely(HWAVEOUT& hWaveOut, WAVEHDR* hdr)
+	{
+		if (!hWaveOut) return MMSYSERR_NOERROR;
+		MMRESULT result = MMSYSERR_NOERROR;
+		if (hdr)
+		{
+			MMRESULT unprep = ::waveOutUnprepareHeader(hWaveOut, hdr, sizeof(*hdr));
+			if (unprep == WAVERR_STILLPLAYING)
+			{
+				::waveOutReset(hWaveOut);
+				for (int i = 0; i < 200 && unprep == WAVERR_STILLPLAYING; ++i)
+				{
+					::Sleep(10);
+					unprep = ::waveOutUnprepareHeader(hWaveOut, hdr, sizeof(*hdr));
+				}
+			}
+			if (unprep != MMSYSERR_NOERROR) result = unprep;
+		}
+		MMRESULT closed = ::waveOutClose(hWaveOut);
+		if (closed == WAVERR_STILLPLAYING)
+		{
+			::waveOutReset(hWaveOut);
+			for (int i = 0; i < 200 && closed == WAVERR_STILLPLAYING; ++i)
+			{
+				::Sleep(10);
+				closed = ::waveOutClose(hWaveOut);
+			}
+		}
+		if (closed != MMSYSERR_NOERROR && result == MMSYSERR_NOERROR) result = closed;
+		if (closed == MMSYSERR_NOERROR) hWaveOut = nullptr;
+		return result;
+	}
+
 	unsigned __stdcall SpeechPlayThread(LPVOID lp)
 	{
 		auto* p = static_cast<SpeechPlayParams*>(lp);
@@ -961,7 +1001,7 @@ namespace
 			mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
 			if (mmr != MMSYSERR_NOERROR)
 			{
-				::waveOutClose(hWaveOut);
+				CloseWaveOutSafely(hWaveOut, nullptr);
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"朗读失败：准备播放缓冲区失败（错误码 %u）。", mmr);
 				if (!stopRequested()) postError(buf);
@@ -972,8 +1012,7 @@ namespace
 			mmr = ::waveOutWrite(hWaveOut, &hdr, sizeof(hdr));
 			if (mmr != MMSYSERR_NOERROR)
 			{
-				::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
-				::waveOutClose(hWaveOut);
+				CloseWaveOutSafely(hWaveOut, &hdr);
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"朗读失败：播放音频失败（错误码 %u）。", mmr);
 				if (!stopRequested()) postError(buf);
@@ -1001,9 +1040,14 @@ namespace
 				if (flags & WHDR_DONE) break;
 			}
 
-			::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
-			::waveOutClose(hWaveOut);
-
+			const MMRESULT closeMmr = CloseWaveOutSafely(hWaveOut, &hdr);
+			if (!stopped && closeMmr != MMSYSERR_NOERROR)
+			{
+				wchar_t buf[96] = {};
+				_snwprintf_s(buf, _TRUNCATE, L"朗读结束但释放音频设备失败（错误码 %u）。", closeMmr);
+				postError(buf);
+				return 0;
+			}
 			if (stopped)
 				postStopped();
 			else if (hwnd)
@@ -1037,15 +1081,20 @@ namespace
 		delete p;
 
 		auto postError = [hwnd, generation](const wchar_t* msg) {
+			std::wstring* s = nullptr;
 			try
 			{
-				auto* s = new std::wstring(msg);
-				if (!::PostMessageW(hwnd, WM_APP_RECORD_PLAY_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(s)))
-					delete s;
+				s = new std::wstring(msg);
 			}
 			catch (...)
 			{
-				// 后台线程分配失败不能终止进程；界面可由用户再次点击“播放录音”恢复。
+				s = nullptr;
+			}
+			if (!::PostMessageW(hwnd, WM_APP_RECORD_PLAY_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(s)))
+			{
+				delete s;
+				// 即使错误文本分配失败或首个消息投递失败，也尝试通知界面复位，避免按钮卡在“停止播放”。
+				::PostMessageW(hwnd, WM_APP_RECORD_PLAY_ERROR, static_cast<WPARAM>(generation), 0);
 			}
 			};
 
@@ -1075,7 +1124,7 @@ namespace
 			mmr = ::waveOutPrepareHeader(hWaveOut, &hdr, sizeof(hdr));
 			if (mmr != MMSYSERR_NOERROR)
 			{
-				::waveOutClose(hWaveOut);
+				CloseWaveOutSafely(hWaveOut, nullptr);
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"准备播放缓冲区失败（错误码 %u）。", mmr);
 				postError(buf);
@@ -1085,8 +1134,7 @@ namespace
 			mmr = ::waveOutWrite(hWaveOut, &hdr, sizeof(hdr));
 			if (mmr != MMSYSERR_NOERROR)
 			{
-				::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
-				::waveOutClose(hWaveOut);
+				CloseWaveOutSafely(hWaveOut, &hdr);
 				wchar_t buf[96] = {};
 				_snwprintf_s(buf, _TRUNCATE, L"播放录音失败（错误码 %u）。", mmr);
 				postError(buf);
@@ -1117,8 +1165,14 @@ namespace
 				}
 			}
 
-			::waveOutUnprepareHeader(hWaveOut, &hdr, sizeof(hdr));
-			::waveOutClose(hWaveOut);
+			const MMRESULT closeMmr = CloseWaveOutSafely(hWaveOut, &hdr);
+			if (!stopped && closeMmr != MMSYSERR_NOERROR)
+			{
+				wchar_t buf[96] = {};
+				_snwprintf_s(buf, _TRUNCATE, L"播放结束但释放音频设备失败（错误码 %u）。", closeMmr);
+				postError(buf);
+				return 0;
+			}
 
 			if (!stopped)
 			{
@@ -2413,6 +2467,10 @@ namespace
 			{
 				SetStatus(hwnd, *s);
 				delete s;
+			}
+			else
+			{
+				SetStatus(hwnd, L"播放录音失败。");
 			}
 			return TRUE;
 		}
