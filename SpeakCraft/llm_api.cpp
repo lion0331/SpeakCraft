@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cwctype>
+#include <exception>
+#include <new>
 #include <vector>
 
 #include "http_winhttp.h"
@@ -273,23 +275,37 @@ LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt) {
  return result;
  }
 
- const std::wstring url = NormalizeEndpoint(cfg.endpoint);
- if (IsInsecureRemoteUrl(url)) {
-  result.error = L"大模型接口地址是明文 http://，会明文传输 API Key；请改用 https:// 地址。";
+ std::wstring url;
+ std::vector<std::pair<std::string, std::string>> headers;
+ std::string body;
+ try {
+  url = NormalizeEndpoint(cfg.endpoint);
+  if (IsInsecureRemoteUrl(url)) {
+   result.error = L"大模型接口地址是明文 http://，会明文传输 API Key；请改用 https:// 地址。";
+   return result;
+  }
+
+  const std::string model = nlohmann::wide_to_utf8(cfg.model);
+  const std::string content = nlohmann::wide_to_utf8(prompt);
+
+  body = "{\"model\":\"" + nlohmann::json::escape(model) + "\","
+   "\"messages\":[{\"role\":\"user\",\"content\":\"" +
+   nlohmann::json::escape(content) + "\"}]}";
+
+  headers.emplace_back("Content-Type", "application/json");
+  headers.emplace_back("Authorization", "Bearer " + nlohmann::wide_to_utf8(cfg.apiKey));
+ } catch (const std::bad_alloc&) {
+  result.error = L"准备大模型请求失败：内存不足";
+  return result;
+ } catch (const std::exception& e) {
+  result.error = L"准备大模型请求失败：" + nlohmann::utf8_to_wide(e.what());
+  return result;
+ } catch (...) {
+  result.error = L"准备大模型请求失败";
   return result;
  }
 
- const std::string model = nlohmann::wide_to_utf8(cfg.model);
- const std::string content = nlohmann::wide_to_utf8(prompt);
-
- std::string body = "{\"model\":\"" + nlohmann::json::escape(model) + "\","
- "\"messages\":[{\"role\":\"user\",\"content\":\"" +
- nlohmann::json::escape(content) + "\"}]}";
-
- std::vector<std::pair<std::string, std::string>> headers;
- headers.emplace_back("Content-Type", "application/json");
- headers.emplace_back("Authorization", "Bearer " + nlohmann::wide_to_utf8(cfg.apiKey));
-
+ // 到这里还没发出任何网络请求；上面本地构造失败时 mayHaveBeenBilled 保持 false，调用方会退还额度。
  HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs);
  ParseCompletionResponse(http, L"大模型", result);
  return result;
@@ -317,41 +333,55 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
  return result;
  }
 
- const std::wstring url = NormalizeEndpoint(cfg.endpoint);
- if (IsInsecureRemoteUrl(url)) {
-  result.error = L"大模型接口地址是明文 http://，会明文传输 API Key 和录音；请改用 https:// 地址。";
+ std::wstring url;
+ std::vector<std::pair<std::string, std::string>> headers;
+ std::string body;
+ try {
+  url = NormalizeEndpoint(cfg.endpoint);
+  if (IsInsecureRemoteUrl(url)) {
+   result.error = L"大模型接口地址是明文 http://，会明文传输 API Key 和录音；请改用 https:// 地址。";
+   return result;
+  }
+
+  const std::string model = nlohmann::wide_to_utf8(cfg.model);
+  const std::string text = nlohmann::wide_to_utf8(prompt);
+
+  // 带上历史轮次：每轮用一条占位 user 消息（原始录音未落文本）+ 助手回复，
+  // 让模型能看到自己之前的点评，从而继续上下文。
+  // 防御性限制历史轮数和单条长度，避免超大回复把下一轮请求体/上下文无限放大。
+  constexpr size_t kMaxHistoryTurns = 4;
+  std::string messages;
+  const size_t historyStart = history.size() > kMaxHistoryTurns ? history.size() - kMaxHistoryTurns : 0;
+  for (size_t i = historyStart; i < history.size(); ++i) {
+   const std::wstring& h = history[i];
+   if (h.find_first_not_of(L" \t\r\n\f\v\u3000") == std::wstring::npos) continue;
+   const std::string hU8 = nlohmann::wide_to_utf8(CapHistoryText(h));
+   messages += "{\"role\":\"user\",\"content\":\"[上一轮用户口语练习，音频未保存；以下是助手上一轮回复]\"},";
+   messages += "{\"role\":\"assistant\",\"content\":\"" + nlohmann::json::escape(hU8) + "\"},";
+  }
+
+  // OpenAI 兼容多模态音频格式：content 为数组，附带 input_audio
+  body = "{\"model\":\"" + nlohmann::json::escape(model) + "\","
+   "\"messages\":[" + messages +
+   "{\"role\":\"user\",\"content\":["
+   "{\"type\":\"text\",\"text\":\"" + nlohmann::json::escape(text) + "\"},"
+   "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" +
+   nlohmann::json::escape(audioBase64) + "\",\"format\":\"wav\"}}]}]}";
+
+  headers.emplace_back("Content-Type", "application/json");
+  headers.emplace_back("Authorization", "Bearer " + nlohmann::wide_to_utf8(cfg.apiKey));
+ } catch (const std::bad_alloc&) {
+  result.error = L"准备大模型请求失败：内存不足";
+  return result;
+ } catch (const std::exception& e) {
+  result.error = L"准备大模型请求失败：" + nlohmann::utf8_to_wide(e.what());
+  return result;
+ } catch (...) {
+  result.error = L"准备大模型请求失败";
   return result;
  }
 
- const std::string model = nlohmann::wide_to_utf8(cfg.model);
- const std::string text = nlohmann::wide_to_utf8(prompt);
-
- // 带上历史轮次：每轮用一条占位 user 消息（原始录音未落文本）+ 助手回复，
- // 让模型能看到自己之前的点评，从而继续上下文。
- // 防御性限制历史轮数和单条长度，避免超大回复把下一轮请求体/上下文无限放大。
- constexpr size_t kMaxHistoryTurns = 4;
- std::string messages;
- const size_t historyStart = history.size() > kMaxHistoryTurns ? history.size() - kMaxHistoryTurns : 0;
- for (size_t i = historyStart; i < history.size(); ++i) {
- const std::wstring& h = history[i];
- if (h.find_first_not_of(L" \t\r\n\f\v\u3000") == std::wstring::npos) continue;
- const std::string hU8 = nlohmann::wide_to_utf8(CapHistoryText(h));
- messages += "{\"role\":\"user\",\"content\":\"[上一轮用户口语练习]\"},";
- messages += "{\"role\":\"assistant\",\"content\":\"" + nlohmann::json::escape(hU8) + "\"},";
- }
-
- // OpenAI 兼容多模态音频格式：content 为数组，附带 input_audio
- std::string body = "{\"model\":\"" + nlohmann::json::escape(model) + "\","
- "\"messages\":[" + messages +
- "{\"role\":\"user\",\"content\":["
- "{\"type\":\"text\",\"text\":\"" + nlohmann::json::escape(text) + "\"},"
- "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" +
- nlohmann::json::escape(audioBase64) + "\",\"format\":\"wav\"}}]}]}";
-
- std::vector<std::pair<std::string, std::string>> headers;
- headers.emplace_back("Content-Type", "application/json");
- headers.emplace_back("Authorization", "Bearer " + nlohmann::wide_to_utf8(cfg.apiKey));
-
+ // 到这里还没发出任何网络请求；上面本地构造失败时 mayHaveBeenBilled 保持 false，调用方会退还额度。
  HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs);
  ParseCompletionResponse(http, L"多模态大模型", result);
  return result;

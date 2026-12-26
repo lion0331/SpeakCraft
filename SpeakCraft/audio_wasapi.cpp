@@ -244,6 +244,13 @@ void WasapiRecorder::Run(const std::shared_ptr<SharedState>& state) {
     bool useEvent = true;
     bool captureStarted = false;
     bool captureOk = true;
+    struct CaptureStopGuard {
+        IAudioClient* client = nullptr;
+        bool armed = false;
+        ~CaptureStopGuard() {
+            if (armed && client) client->Stop();
+        }
+    } captureStopGuard{pAudioClient};
 
     do {
         if (FAILED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -350,6 +357,7 @@ void WasapiRecorder::Run(const std::shared_ptr<SharedState>& state) {
             break;
         }
         captureStarted = true;
+        captureStopGuard.armed = true;
 
         // 采集循环：任何一次迭代都会检查停止事件，保证 Stop() 能立即生效
         while (true) {
@@ -397,11 +405,17 @@ void WasapiRecorder::Run(const std::shared_ptr<SharedState>& state) {
                 const size_t room = maxPcmBytes - pcm.size();
                 if (sampleBytes > room) sampleBytes = room;
                 if (sampleBytes > 0) {
-                    if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || data == nullptr) {
-                        // 静音包 pData 内容可能是无效数据，必须主动写零。
-                        pcm.insert(pcm.end(), sampleBytes, 0);
-                    } else {
-                        pcm.insert(pcm.end(), data, data + sampleBytes);
+                    try {
+                        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || data == nullptr) {
+                            // 静音包 pData 内容可能是无效数据，必须主动写零。
+                            pcm.insert(pcm.end(), sampleBytes, 0);
+                        } else {
+                            pcm.insert(pcm.end(), data, data + sampleBytes);
+                        }
+                    } catch (...) {
+                        // 分配失败/异常展开前也要归还采集缓冲区，避免音频引擎长期占用该包。
+                        pCapture->ReleaseBuffer(frames);
+                        throw;
                     }
                 }
                 pCapture->ReleaseBuffer(frames);
@@ -409,7 +423,10 @@ void WasapiRecorder::Run(const std::shared_ptr<SharedState>& state) {
             if (!captureOk) break;
         }
 
-        if (captureStarted) pAudioClient->Stop();
+        if (captureStarted) {
+            pAudioClient->Stop();
+            captureStopGuard.armed = false;
+        }
         if (!captureOk) {
             // 设备中途断开/被收回时，即使已经采到一部分数据也明确报错，避免把半截录音送去评测。
             SetError(*state, L"录音过程中音频设备异常（可能已断开或被其他程序占用），本次录音作废。");

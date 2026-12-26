@@ -42,7 +42,11 @@ std::wstring RedactUrlForDisplay(const std::wstring& url) {
  const size_t schemePos = url.find(L"://");
  const size_t hostStart = (schemePos == std::wstring::npos) ? 0 : schemePos + 3;
  const size_t hostEnd = url.find_first_of(L"/?#", hostStart);
- const size_t atPos = url.rfind(L'@', hostEnd == std::wstring::npos ? std::wstring::npos : hostEnd - 1);
+ size_t atPos = std::wstring::npos;
+ if (hostStart < url.size() && (hostEnd == std::wstring::npos || hostEnd > hostStart)) {
+  const size_t lastHostChar = (hostEnd == std::wstring::npos) ? std::wstring::npos : hostEnd - 1;
+  atPos = url.rfind(L'@', lastHostChar);
+ }
  std::wstring out = url;
  if (atPos != std::wstring::npos && atPos >= hostStart) {
   out = out.substr(0, hostStart) + L"***" + out.substr(atPos);
@@ -59,6 +63,33 @@ std::wstring RedactUrlForDisplay(const std::wstring& url) {
   out += L"#***";
  }
  return out;
+}
+
+bool IsHttpHeaderNameChar(unsigned char c) {
+ if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
+ switch (c) {
+  case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
+  case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+   return true;
+  default:
+   return false;
+ }
+}
+
+bool IsValidHttpHeaderName(const std::string& name) {
+ if (name.empty()) return false;
+ for (unsigned char c : name) {
+  if (!IsHttpHeaderNameChar(c)) return false;
+ }
+ return true;
+}
+
+bool IsValidHttpHeaderValue(const std::string& value) {
+ for (unsigned char c : value) {
+  if (c == '\r' || c == '\n' || c == 0) return false;
+  if ((c < 0x20 && c != '\t') || c == 0x7F) return false;
+ }
+ return true;
 }
 
 bool ParseUrl(const std::wstring& url, UrlParts& parts) {
@@ -291,9 +322,8 @@ HttpResponse HttpPost(const std::wstring& url,
 
  // 逐个添加调用方提供的请求头；Host 由 WinHTTP 根据连接主机生成，调用方若显式传入则覆盖。
  for (const auto& h : headers) {
- if (h.first.empty() || h.first.find_first_of("\r\n") != std::string::npos ||
-  h.second.find_first_of("\r\n") != std::string::npos) {
-  result.error = L"请求头不合法：名称或值中包含空名称或换行符";
+ if (!IsValidHttpHeaderName(h.first) || !IsValidHttpHeaderValue(h.second)) {
+  result.error = L"请求头不合法：名称含非法字符，或值中包含换行/控制字符";
   return result;
  }
  std::wstring oneHeader = Utf8ToWide(h.first + ": " + h.second);

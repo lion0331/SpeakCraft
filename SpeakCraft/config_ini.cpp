@@ -141,8 +141,21 @@ std::wstring UnprotectSecret(const std::wstring& stored, bool& decryptFailed) {
   void* ptr = nullptr;
   ~LocalFreeGuard() { if (ptr) ::LocalFree(ptr); }
  } outGuard{ outBlob.pbData };
+ if (outBlob.cbData == 0 || outBlob.pbData == nullptr) return L"";
  std::string utf8(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
  return Utf8ToWideLocal(utf8);
+}
+
+bool ExistingIniFileIsReadable(const std::wstring& path) {
+ const DWORD attrs = ::GetFileAttributesW(path.c_str());
+ if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+ if (attrs & FILE_ATTRIBUTE_DIRECTORY) return false;
+ HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ,
+  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+ if (h == INVALID_HANDLE_VALUE) return false;
+ ::CloseHandle(h);
+ return true;
 }
 
 std::wstring GetIniString(const wchar_t* section, const wchar_t* key, const std::wstring& def) {
@@ -156,7 +169,11 @@ std::wstring GetIniString(const wchar_t* section, const wchar_t* key, const std:
   std::wstring buf(size, L'\0');
   const DWORD n = ::GetPrivateProfileStringW(section, key, kMissing, buf.data(), size, iniPath.c_str());
   if (n == 0) {
-   // 键存在但值为空时 API 返回 0；读取失败也返回 0，按空值处理，避免误回落到默认配置。
+   // 返回 0 既可能是“键存在且值为空”，也可能是 INI 无法读取（权限/IO/不是有效配置）。
+   // 配置文件不存在或可读时按空值处理；存在但打不开时回退默认值，避免把读取失败当成用户清空了配置。
+   const DWORD attrs = ::GetFileAttributesW(iniPath.c_str());
+   if (attrs == INVALID_FILE_ATTRIBUTES) return def;
+   if (!ExistingIniFileIsReadable(iniPath)) return def;
    return L"";
   }
   if (n < size - 1) {
@@ -236,11 +253,18 @@ bool FlushIniCache(const std::wstring& path) {
  if (path.empty()) return false;
  // 刷新 profile 缓存，减少多实例之间读取到旧配额计数的窗口。
  // 注意：对显式文件路径调用 WritePrivateProfileString(NULL,NULL,NULL,path) 常返回 FALSE/ERROR_FILE_NOT_FOUND
- // （Profile API 认为该路径没有缓存），因此不能只凭该返回值判失败；写入本身已由上面的
- // WritePrivateProfileString(section,key,value,path) 返回 TRUE 确认。这里额外确认文件确实存在且不是目录。
+ // （Profile API 认为该路径没有缓存），因此不能只凭该返回值判失败；
+ // 这里再实际打开文件并调用 FlushFileBuffers，确认写入真的已经落盘。
  ::WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
  const DWORD attrs = ::GetFileAttributesW(path.c_str());
- return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+ if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+ HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+ if (h == INVALID_HANDLE_VALUE) return false;
+ const BOOL flushed = ::FlushFileBuffers(h);
+ ::CloseHandle(h);
+ return flushed != FALSE;
 }
 
 bool SetIniStringToPath(const std::wstring& path, const wchar_t* section, const wchar_t* key,
@@ -415,6 +439,12 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
    ::DeleteFileW(tempPath.c_str()); // CopyFile 失败也可能留下部分临时文件
    return false;
   }
+  // CopyFileW 会把正式 INI 的只读属性一起复制到临时副本，导致后续 Profile API 写入失败。
+  // 临时副本只用于本次原子替换，统一清掉只读/隐藏等属性。
+  if (!::SetFileAttributesW(tempPath.c_str(), FILE_ATTRIBUTE_NORMAL)) {
+   ::DeleteFileW(tempPath.c_str());
+   return false;
+  }
  } else {
   ::DeleteFileW(tempPath.c_str());
  }
@@ -475,14 +505,35 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
   ::DeleteFileW(tempPath.c_str());
   return false;
  }
- const bool moved = ::MoveFileExW(tempPath.c_str(), iniPath.c_str(),
-  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+ auto replaceTarget = [&]() -> bool {
+  return ::MoveFileExW(tempPath.c_str(), iniPath.c_str(),
+   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+ };
+ bool moved = false;
+ for (int attempt = 1; attempt <= 3 && !moved; ++attempt) {
+  moved = replaceTarget();
+  if (!moved && attempt < 3) ::Sleep(50u * static_cast<DWORD>(attempt));
+ }
+ // 正式 INI 被用户手工设为只读时原子替换会失败。用户明确点击保存，临时清除只读后重试一次；
+ // 若重试仍失败则恢复只读属性，避免失败保存悄悄改动正式文件属性。
+ if (!moved) {
+  const DWORD targetAttrs = ::GetFileAttributesW(iniPath.c_str());
+  if (targetAttrs != INVALID_FILE_ATTRIBUTES &&
+   (targetAttrs & FILE_ATTRIBUTE_READONLY) != 0) {
+   if (::SetFileAttributesW(iniPath.c_str(), targetAttrs & ~FILE_ATTRIBUTE_READONLY)) {
+    moved = replaceTarget();
+    if (!moved) ::SetFileAttributesW(iniPath.c_str(), targetAttrs);
+   }
+  }
+ }
  if (moved) {
   FlushIniCache(iniPath);
   // 只有正式文件替换成功后才清除“解密失败”标记，避免保存失败却让界面误以为密钥已恢复。
   if (clearSecretId) g_decryptFailedSecretId = false;
   if (clearSecretKey) g_decryptFailedSecretKey = false;
   if (clearLlmKey) g_decryptFailedLlmKey = false;
+  // 保存已证明配置目录可写，顺带刷新跨日用量清零状态，避免旧的“可能无写入权限”提示长期残留。
+  g_usageResetFailed = !ResetUsageIfNeeded();
   return true;
  }
 
@@ -500,8 +551,8 @@ QuotaStatus TryConsumeEval(int dailyLimit) {
  int used = 0;
  // 损坏/空/缺失的计数绝不能回退成 0，否则一次半写入就会重置当日额度。
  if (!ReadQuotaCount(L"eval_count", used)) return QuotaStatus::WriteFailed;
- if (used >= limit) return QuotaStatus::LimitReached;
  if (used >= 0x7FFFFFFF) return QuotaStatus::WriteFailed;
+ if (used >= limit) return QuotaStatus::LimitReached;
  if (!SetIniInt(L"usage", L"eval_count", used + 1)) return QuotaStatus::WriteFailed;
  return QuotaStatus::Ok;
 }
@@ -512,8 +563,8 @@ QuotaStatus TryConsumeLlm(int dailyLimit) {
  int limit = SafeLimit(dailyLimit, 50);
  int used = 0;
  if (!ReadQuotaCount(L"llm_count", used)) return QuotaStatus::WriteFailed;
- if (used >= limit) return QuotaStatus::LimitReached;
  if (used >= 0x7FFFFFFF) return QuotaStatus::WriteFailed;
+ if (used >= limit) return QuotaStatus::LimitReached;
  if (!SetIniInt(L"usage", L"llm_count", used + 1)) return QuotaStatus::WriteFailed;
  return QuotaStatus::Ok;
 }

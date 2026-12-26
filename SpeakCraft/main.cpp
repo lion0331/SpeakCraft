@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -95,6 +96,8 @@ namespace
 	void RefreshIdleActionButtons(HWND hwnd);
 	bool StopAudioBeforeNavigate(HWND hwnd);
 	bool WaitAndReleaseHandle(HANDLE& h, DWORD timeoutMs);
+	std::wstring TrimWide(const std::wstring& s);
+	bool SpTokenIsEnglish(ISpObjectToken* tok);
 	struct SpeechPlayParams
 	{
 		HWND hwnd = nullptr;
@@ -665,8 +668,27 @@ namespace
 		return info.dataOffset + info.dataSize <= wav.size();
 	}
 
-	// 优先选择英文 SAPI 语音；中文系统默认语音可能是中文包，读英文会带明显口音。
-	// 找不到英文语音时保持默认 voice，不阻塞朗读。
+	// 读取 SAPI 语音 token 的 Attributes/Language（十六进制 LCID），判断主语言是否为英语。
+	bool SpTokenIsEnglish(ISpObjectToken* tok)
+	{
+		if (!tok) return false;
+		ISpDataKey* attrs = nullptr;
+		if (FAILED(tok->OpenKey(L"Attributes", &attrs)) || !attrs) return false;
+		bool english = false;
+		LPWSTR lang = nullptr;
+		if (SUCCEEDED(attrs->GetStringValue(L"Language", &lang)) && lang)
+		{
+			wchar_t* end = nullptr;
+			const unsigned long lcid = std::wcstoul(lang, &end, 16);
+			if (end != lang && lcid != 0 && (lcid & 0x3FFul) == 0x09ul) english = true; // LANG_ENGLISH = 0x09
+			::CoTaskMemFree(lang);
+		}
+		attrs->Release();
+		return english;
+	}
+
+	// 优先选择英文 SAPI 语音；先枚举 en-US，再回退到任意英文区域（en-GB/en-AU 等），
+	// 最后才保持默认 voice，避免只有非美式英文语音的系统用中文语音读英文。
 	void SelectEnglishVoice(ISpVoice* pVoice)
 	{
 		if (!pVoice) return;
@@ -678,17 +700,36 @@ namespace
 		hr = cat->SetId(SPCAT_VOICES, FALSE);
 		if (SUCCEEDED(hr))
 		{
-			IEnumSpObjectTokens* en = nullptr;
-			hr = cat->EnumTokens(L"Language=409", nullptr, &en);
-			if (SUCCEEDED(hr) && en)
+			bool selected = false;
+			IEnumSpObjectTokens* enUs = nullptr;
+			if (SUCCEEDED(cat->EnumTokens(L"Language=409", nullptr, &enUs)) && enUs)
 			{
 				ISpObjectToken* tok = nullptr;
-				if (SUCCEEDED(en->Item(0, &tok)) && tok)
+				if (SUCCEEDED(enUs->Item(0, &tok)) && tok)
 				{
-					pVoice->SetVoice(tok);
+					selected = SUCCEEDED(pVoice->SetVoice(tok));
 					tok->Release();
 				}
-				en->Release();
+				enUs->Release();
+			}
+			if (!selected)
+			{
+				IEnumSpObjectTokens* all = nullptr;
+				if (SUCCEEDED(cat->EnumTokens(nullptr, nullptr, &all)) && all)
+				{
+					ISpObjectToken* tok = nullptr;
+					while (all->Next(1, &tok, nullptr) == S_OK && tok)
+					{
+						if (SpTokenIsEnglish(tok) && SUCCEEDED(pVoice->SetVoice(tok)))
+						{
+							tok->Release();
+							break;
+						}
+						tok->Release();
+						tok = nullptr;
+					}
+					all->Release();
+				}
 			}
 		}
 		cat->Release();
@@ -1751,6 +1792,8 @@ namespace
 		}
 
 		// 主模式：课文跟读（评测 API + 纯文本大模型点评，极低成本）
+		// 与 EvaluateSpeech 内部一致：先去掉手工编辑 INI 残留的首尾空白，再校验纯数字 AppId。
+		p->eval.appId = TrimWide(p->eval.appId);
 		if (p->eval.secretId.empty() || p->eval.secretKey.empty() || p->eval.appId.empty())
 		{
 			PostEvalFailure(p->hwnd, L"口语评测的 SecretId / SecretKey / AppId 未配置，请先到“设置”中填写。");
@@ -2258,6 +2301,12 @@ namespace
 			ready = L"已加载 " + std::to_wstring(loadedLessons) +
 				L" 课。点击“开始录音”跟读，或勾选“自由对话”后自由口语练习。";
 		}
+		if (!g_books.LoadWarnings().empty())
+		{
+			const auto& warnings = g_books.LoadWarnings();
+			ready += L"\n注意：有 " + std::to_wstring(warnings.size()) + L" 个教材文件未加载（" +
+				warnings.front() + (warnings.size() > 1 ? L" 等" : L"") + L"），请检查 books 中的 JSON。";
+		}
 		if (ConfigHasDecryptFailure())
 		{
 			ready += L"\n注意：部分密钥无法解密（配置可能来自其他 Windows 用户/电脑），请到“设置”重新填写；留空保存不会覆盖原密文。";
@@ -2502,20 +2551,29 @@ namespace
 			}
 			else if (id == IDC_LLM_FEEDBACK_CHECK)
 			{
-				g_llm.feedbackEnabled =
+				const bool wantEnabled =
 					(IsDlgButtonChecked(hwnd, IDC_LLM_FEEDBACK_CHECK) == BST_CHECKED);
-				bool saved = SaveConfig(g_eval, g_llm, g_limits);
+				LlmConfig candidate = g_llm;
+				candidate.feedbackEnabled = wantEnabled;
+				const bool saved = SaveConfig(g_eval, candidate, g_limits);
 				if (!saved)
 				{
-					SetStatus(hwnd, L"设置写入失败：exe 所在目录可能没有写权限，重启后该项可能不会保留。");
-				}
-				else if (g_llm.feedbackEnabled)
-				{
-					SetStatus(hwnd, L"已开启 AI 教学点评：评测后自动生成点评。");
+					// 与设置对话框保持一致：保存失败不提交内存配置，并把复选框恢复原状。
+					CheckDlgButton(hwnd, IDC_LLM_FEEDBACK_CHECK,
+						g_llm.feedbackEnabled ? BST_CHECKED : BST_UNCHECKED);
+					SetStatus(hwnd, L"设置写入失败：exe 所在目录可能没有写权限或配置文件正被占用，本次更改未生效。");
 				}
 				else
 				{
-					SetStatus(hwnd, L"已关闭 AI 教学点评：评测后仅显示评分。");
+					g_llm.feedbackEnabled = wantEnabled;
+					if (g_llm.feedbackEnabled)
+					{
+						SetStatus(hwnd, L"已开启 AI 教学点评：评测后自动生成点评。");
+					}
+					else
+					{
+						SetStatus(hwnd, L"已关闭 AI 教学点评：评测后仅显示评分。");
+					}
 				}
 			}
 			else if (id == IDC_SETTINGS_BUTTON)
@@ -2725,9 +2783,9 @@ namespace
 				MessageBoxW(hwnd, L"朗读播放线程仍在收尾，请稍后重试关闭。", L"SpeakCraft", MB_ICONINFORMATION);
 				return TRUE;
 			}
-			if (g_recorder.IsRecording())
+			if (g_recorder.IsRecording() || g_recordStartTick != 0 || g_recordStopTick != 0)
 			{
-				g_recorder.Stop();
+				if (g_recorder.IsRecording()) g_recorder.Stop();
 				if (!g_recorder.WaitUntilFinished(5000))
 				{
 					const int answer = MessageBoxW(hwnd,
@@ -2800,26 +2858,36 @@ namespace
 			if (data && data != CB_ERR) llm.modelType = reinterpret_cast<const wchar_t*>(data);
 		}
 
-		// 评测与大模型超时分别配置，底层严格按此值执行（不再暗中强制 60/120 秒下限）。
-		int evalTimeoutSec = GetDlgItemInt(hwnd, IDC_EVAL_TIMEOUT_EDIT, nullptr, FALSE);
-		if (evalTimeoutSec <= 0) evalTimeoutSec = 60;
-		if (evalTimeoutSec < 30) evalTimeoutSec = 30;
-		if (evalTimeoutSec > 300) evalTimeoutSec = 300;
-		int llmTimeoutSec = GetDlgItemInt(hwnd, IDC_LLM_TIMEOUT_EDIT, nullptr, FALSE);
-		if (llmTimeoutSec <= 0) llmTimeoutSec = 120;
-		if (llmTimeoutSec < 60) llmTimeoutSec = 60;
-		if (llmTimeoutSec > 300) llmTimeoutSec = 300;
-		eval.timeoutMs = evalTimeoutSec * 1000;
-		llm.timeoutMs = llmTimeoutSec * 1000;
+		// 评测与大模型超时分别配置；范围与底层/加载配置保持一致（评测 30~300 秒，大模型 60~300 秒）。
+		// 非法、空值、负数或溢出输入明确提示并停留在设置窗口，不再静默替换成默认值。
+		auto readIntInRange = [&](int id, const wchar_t* label, UINT minVal, UINT maxVal, UINT& out) -> bool {
+			BOOL translated = FALSE;
+			const UINT raw = GetDlgItemInt(hwnd, id, &translated, FALSE);
+			if (translated && raw >= minVal && raw <= maxVal) {
+				out = raw;
+				return true;
+			}
+			std::wstring msg = std::wstring(label) + L"必须是 " + std::to_wstring(minVal) +
+				L" 到 " + std::to_wstring(maxVal) + L" 之间的整数，请修改后重试。";
+			MessageBoxW(hwnd, msg.c_str(), L"输入不合法", MB_ICONWARNING);
+			HWND ctl = GetDlgItem(hwnd, id);
+			if (ctl) {
+				SetFocus(ctl);
+				SendMessageW(ctl, EM_SETSEL, 0, -1);
+			}
+			return false;
+		};
 
-		int evalLimit = GetDlgItemInt(hwnd, IDC_EVAL_LIMIT_EDIT, nullptr, FALSE);
-		int llmLimit = GetDlgItemInt(hwnd, IDC_LLM_LIMIT_EDIT, nullptr, FALSE);
-		if (evalLimit <= 0) evalLimit = 200;
-		if (llmLimit <= 0) llmLimit = 50;
-		if (evalLimit > 10000) evalLimit = 10000;
-		if (llmLimit > 10000) llmLimit = 10000;
-		limits.dailyEvalLimit = evalLimit;
-		limits.dailyLlmLimit = llmLimit;
+		UINT evalTimeoutSec = 0, llmTimeoutSec = 0;
+		UINT evalLimit = 0, llmLimit = 0;
+		if (!readIntInRange(IDC_EVAL_TIMEOUT_EDIT, L"评测超时（秒）", 30, 300, evalTimeoutSec)) return false;
+		if (!readIntInRange(IDC_LLM_TIMEOUT_EDIT, L"大模型超时（秒）", 60, 300, llmTimeoutSec)) return false;
+		if (!readIntInRange(IDC_EVAL_LIMIT_EDIT, L"评测每日上限", 1, 10000, evalLimit)) return false;
+		if (!readIntInRange(IDC_LLM_LIMIT_EDIT, L"大模型每日上限", 1, 10000, llmLimit)) return false;
+		eval.timeoutMs = static_cast<int>(evalTimeoutSec * 1000u);
+		llm.timeoutMs = static_cast<int>(llmTimeoutSec * 1000u);
+		limits.dailyEvalLimit = static_cast<int>(evalLimit);
+		limits.dailyLlmLimit = static_cast<int>(llmLimit);
 
 		const bool saved = SaveConfig(eval, llm, limits);
 		if (saved)
@@ -3101,7 +3169,16 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 		}
 	}
 
-	DialogBoxParamW(hInstance, MAKEINTRESOURCEW(IDD_MAIN_DIALOG), nullptr, MainDlgProc, 0);
+	const INT_PTR mainDialogResult = DialogBoxParamW(
+		hInstance, MAKEINTRESOURCEW(IDD_MAIN_DIALOG), nullptr, MainDlgProc, 0);
+	if (mainDialogResult == -1)
+	{
+		wchar_t msg[160] = {};
+		_snwprintf_s(msg, _TRUNCATE,
+			L"无法创建 SpeakCraft 主窗口（错误码 %lu）。",
+			static_cast<unsigned long>(::GetLastError()));
+		MessageBoxW(nullptr, msg, L"SpeakCraft", MB_ICONERROR);
+	}
 
 	StopRecordPlayback(nullptr);
 	if (g_playThread) WaitAndReleaseHandle(g_playThread, 10000);
@@ -3110,9 +3187,10 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 		::CloseHandle(g_playStopEvent);
 		g_playStopEvent = nullptr;
 	}
-	if (g_recorder.IsRecording())
+	if (g_recorder.IsRecording()) g_recorder.Stop();
+	// 即使录制状态位已清零，线程也可能正在生成 WAV/收尾；统一等它退出，避免析构时强杀线程。
+	if (g_recorder.IsRecording() || g_recordStartTick != 0 || g_recordStopTick != 0)
 	{
-		g_recorder.Stop();
 		g_recorder.WaitUntilFinished(5000);
 	}
 	StopSpeaking(nullptr, false);

@@ -143,7 +143,10 @@ public:
                     throw std::runtime_error("json: number is not an integer in int range");
                 return static_cast<int>(*p);
             }
-            if (const auto* p = std::get_if<bool>(&m_value)) return *p ? 1 : 0;
+            if (const auto* p = std::get_if<bool>(&m_value)) {
+                (void)p;
+                throw std::runtime_error("json: value is not an integer");
+            }
             throw std::runtime_error("json: value is not an integer");
         } else if constexpr (std::is_same_v<T, int64_t>) {
             if (const auto* p = std::get_if<int64_t>(&m_value)) return *p;
@@ -185,24 +188,51 @@ public:
     static std::string escape(const std::string& s) {
         std::string out;
         out.reserve(s.size() + 16);
-        for (unsigned char c : s) {
-            switch (c) {
-                case '"': out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\b': out += "\\b"; break;
-                case '\f': out += "\\f"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (c < 0x20) {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                        out += buf;
-                    } else {
-                        out += static_cast<char>(c);
-                    }
+        for (size_t i = 0; i < s.size();) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c < 0x80) {
+                switch (c) {
+                    case '"': out += "\\\""; break;
+                    case '\\': out += "\\\\"; break;
+                    case '\b': out += "\\b"; break;
+                    case '\f': out += "\\f"; break;
+                    case '\n': out += "\\n"; break;
+                    case '\r': out += "\\r"; break;
+                    case '\t': out += "\\t"; break;
+                    default:
+                        if (c < 0x20) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                            out += buf;
+                        } else {
+                            out += static_cast<char>(c);
+                        }
+                }
+                ++i;
+                continue;
             }
+            // 校验多字节 UTF-8；非法字节替换成 U+FFFD，避免拼出服务端/浏览器无法解析的 JSON。
+            size_t len = 0;
+            uint32_t cp = 0;
+            if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+            else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+            else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+            else { out += "\\ufffd"; ++i; continue; }
+            if (i + len > s.size()) { out += "\\ufffd"; ++i; continue; }
+            bool valid = true;
+            for (size_t k = 1; k < len; ++k) {
+                const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+                if ((cc & 0xC0) != 0x80) { valid = false; break; }
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+            if (!valid || (len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+                (len == 4 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                out += "\\ufffd";
+                ++i;
+                continue;
+            }
+            out.append(s, i, len);
+            i += len;
         }
         return out;
     }

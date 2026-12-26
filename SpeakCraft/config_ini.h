@@ -10,8 +10,9 @@ struct EvalConfig
  std::wstring secretKey;
  std::wstring endpoint = L"soe.cloud.tencent.com"; // 新版智聆口语评测 WebSocket 域名
  std::wstring appId;
+ // 以下 version/region 仅为兼容旧版配置文件的读写保留；新版腾讯智聆 WebSocket 协议不使用这两个字段。
  std::wstring version = L"2018-07-24";
- std::wstring region = L"ap-guangzhou"; // 地域参数（SOEN 必填，默认广州）
+ std::wstring region = L"ap-guangzhou";
  int timeoutMs = 60000;
  // 业务参数放到配置内
  int serverEngineType = 2; // 1=16k_zh 中文标准版；2=16k_en 英文标准版

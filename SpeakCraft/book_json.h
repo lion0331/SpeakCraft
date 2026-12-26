@@ -15,6 +15,8 @@ public:
     bool LoadFromDirectory(const std::wstring& dir);
 
     const std::vector<Lesson>& Lessons() const { return m_lessons; }
+    // 加载过程中被跳过的文件/原因，供界面提示，避免教材损坏时静默缺失。
+    const std::vector<std::wstring>& LoadWarnings() const { return m_loadWarnings; }
 
     std::vector<int> BookNumbers() const;
     std::vector<int> LessonNumbersForBook(int book) const;
@@ -25,4 +27,5 @@ public:
 
 private:
     std::vector<Lesson> m_lessons;
+    std::vector<std::wstring> m_loadWarnings;
 };

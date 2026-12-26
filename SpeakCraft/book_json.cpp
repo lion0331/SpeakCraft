@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <new>
 #include <sstream>
 #include <utility>
 
@@ -13,16 +15,22 @@
 namespace {
 
 // 读取文本文件并自动去除 UTF-8 BOM；若为 UTF-16(LE/BE) 自动转换为 UTF-8。
-std::string ReadAllText(const std::wstring& path) {
+// error 非空表示读取/解码失败；空文件返回空串且 error 为空，由调用方按“文件为空”提示。
+std::string ReadAllText(const std::wstring& path, std::wstring& error) {
+    error.clear();
     constexpr std::streamoff kMaxBookFileBytes = 8 * 1024 * 1024;
     std::ifstream file(path, std::ios::binary);
-    if (!file) return "";
+    if (!file) { error = L"无法打开文件"; return ""; }
     file.seekg(0, std::ios::end);
     const std::streamoff size = file.tellg();
-    if (size < 0 || size > kMaxBookFileBytes) return "";
+    if (size < 0) { error = L"无法读取文件大小"; return ""; }
+    if (size > kMaxBookFileBytes) { error = L"文件超过 8MB 上限"; return ""; }
     file.seekg(0, std::ios::beg);
     std::string bytes(static_cast<size_t>(size), '\0');
-    if (size > 0 && !file.read(bytes.data(), static_cast<std::streamsize>(size))) return "";
+    if (size > 0 && !file.read(bytes.data(), static_cast<std::streamsize>(size))) {
+        error = L"读取文件内容失败";
+        return "";
+    }
     if (bytes.size() < 2) return bytes;
 
     // UTF-8 BOM: EF BB BF
@@ -35,7 +43,7 @@ std::string ReadAllText(const std::wstring& path) {
 
     // UTF-16 LE BOM: FF FE
     if (static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
-        if (((bytes.size() - 2) % 2) != 0) return ""; // BOM 后出现奇数孤立字节，文件已损坏
+        if (((bytes.size() - 2) % 2) != 0) { error = L"UTF-16LE 文件损坏（BOM 后存在奇数孤立字节）"; return ""; }
         std::wstring wide;
         size_t n = (bytes.size() - 2) / 2;
         wide.resize(n);
@@ -45,7 +53,7 @@ std::string ReadAllText(const std::wstring& path) {
 
     // UTF-16 BE BOM: FE FF
     if (static_cast<unsigned char>(bytes[0]) == 0xFE && static_cast<unsigned char>(bytes[1]) == 0xFF) {
-        if (((bytes.size() - 2) % 2) != 0) return ""; // BOM 后出现奇数孤立字节，文件已损坏
+        if (((bytes.size() - 2) % 2) != 0) { error = L"UTF-16BE 文件损坏（BOM 后存在奇数孤立字节）"; return ""; }
         std::wstring wide;
         size_t n = (bytes.size() - 2) / 2;
         wide.resize(n);
@@ -105,6 +113,16 @@ bool ParseLessonFile(const std::string& text, std::vector<Lesson>& out) {
 
 bool BookManager::LoadFromDirectory(const std::wstring& dir) {
     m_lessons.clear();
+    m_loadWarnings.clear();
+    auto baseName = [](const std::wstring& p) -> std::wstring {
+        const size_t pos = p.find_last_of(L"\\/");
+        return pos == std::wstring::npos ? p : p.substr(pos + 1);
+    };
+    auto addWarning = [this](const std::wstring& name, const std::wstring& reason) {
+        try {
+            m_loadWarnings.push_back(name + L"：" + reason);
+        } catch (...) {}
+    };
     try {
         std::wstring pattern = dir;
         if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
@@ -134,16 +152,41 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
         std::sort(files.begin(), files.end());
         for (const auto& file : files) {
             const size_t oldSize = m_lessons.size();
+            const std::wstring name = baseName(file);
             try {
-                std::string text = ReadAllText(file);
-                if (text.empty()) continue;
+                std::wstring readError;
+                std::string text = ReadAllText(file, readError);
+                if (!readError.empty()) {
+                    addWarning(name, readError);
+                    continue;
+                }
+                if (text.empty()) {
+                    addWarning(name, L"文件为空");
+                    continue;
+                }
                 // 先解析到临时数组，整份文件成功后一次性合并，避免异常时把半份教材留在内存里。
                 std::vector<Lesson> parsed;
-                if (!ParseLessonFile(text, parsed)) continue;
+                if (!ParseLessonFile(text, parsed)) {
+                    addWarning(name, L"缺少 lessons 数组或教材结构不受支持");
+                    continue;
+                }
+                if (parsed.empty()) {
+                    addWarning(name, L"未包含有效课程（需要 book/lesson 和至少一个非空句子）");
+                    continue;
+                }
                 for (auto& lesson : parsed) m_lessons.push_back(std::move(lesson));
-            } catch (...) {
-                // 读取/分配异常不能穿透到 UI 初始化；回滚本文件已追加的部分后继续加载其他文件。
+            } catch (const std::bad_alloc&) {
                 try { m_lessons.resize(oldSize); } catch (...) {}
+                addWarning(name, L"内存不足，已跳过");
+                continue;
+            } catch (const std::exception&) {
+                // 读取/分配/JSON 解析异常不能穿透到 UI 初始化；回滚本文件已追加的部分后继续加载其他文件。
+                try { m_lessons.resize(oldSize); } catch (...) {}
+                addWarning(name, L"JSON 解析失败或文件内容损坏");
+                continue;
+            } catch (...) {
+                try { m_lessons.resize(oldSize); } catch (...) {}
+                addWarning(name, L"加载失败");
                 continue;
             }
         }

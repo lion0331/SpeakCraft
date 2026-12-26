@@ -18,6 +18,7 @@
 #include <cwctype>
 #include <iomanip>
 #include <map>
+#include <new>
 #include <random>
 #include <sstream>
 #include <string>
@@ -343,7 +344,10 @@ namespace
   if (host.empty()) return fail();
   for (wchar_t ch : host)
   {
-   if (std::iswspace(static_cast<wint_t>(ch)) || ch == L'@' || ch == L'[' || ch == L']' ||
+   // 与 http_winhttp.cpp 的 ParseUrl 保持一致：拒绝空白、控制字符、反斜杠和 URL 分隔符，
+   // 避免 WinHTTP 对主机名的解析与签名原文中的主机不一致。
+   if (ch <= 0x20 || ch == 0x7F || ch == L'\\' ||
+       std::iswspace(static_cast<wint_t>(ch)) || ch == L'@' || ch == L'[' || ch == L']' ||
        ch == L'/' || ch == L'?' || ch == L'#')
     return fail();
   }
@@ -416,14 +420,26 @@ namespace
     return def;
    return static_cast<int>(d);
   }
-  if (v.is_boolean()) return v.get<bool>() ? 1 : 0;
   if (v.is_string())
   {
    const std::string s = v.get<std::string>();
+   size_t b = 0, e = s.size();
+   while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+   while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+   if (b == e || e - b > 32) return def;
+   const std::string t = s.substr(b, e - b);
+   // 只接受可选正负号加纯数字，不接受十六进制、正号前后空格或空串。
+   size_t p = 0;
+   if (t[p] == L'+' || t[p] == L'-') ++p;
+   if (p >= t.size()) return def;
+   for (; p < t.size(); ++p)
+   {
+    if (t[p] < '0' || t[p] > '9') return def;
+   }
    char* end = nullptr;
    errno = 0;
-   const long n = std::strtol(s.c_str(), &end, 10);
-   if (errno != ERANGE && end && end != s.c_str() && *end == '\0' &&
+   const long long n = std::strtoll(t.c_str(), &end, 10);
+   if (errno != ERANGE && end && end != t.c_str() && *end == '\0' &&
        n >= INT_MIN && n <= INT_MAX)
     return static_cast<int>(n);
   }
@@ -877,14 +893,18 @@ namespace
     else if (j["result"].is_object())
     {
      // result={} 或没有任何评分字段的对象不是有效评测结果，不能当成成功 0 分。
-     state.resultParseError = true;
+     // 与字符串分支一致：有此前有效结果时，孤立坏中间帧不覆盖它；最终帧显式带坏 result 时必须清空。
      state.error = L"评测结果为空或缺少有效评分字段";
      frameResultError = true;
-     if (finalFlag == 1)
+     if (finalFlag == 1 || !state.hasResult)
      {
-      state.hasResult = false;
-      state.lastResult = nlohmann::json();
-      state.lastResultRaw.clear();
+      state.resultParseError = true;
+      if (finalFlag == 1)
+      {
+       state.hasResult = false;
+       state.lastResult = nlohmann::json();
+       state.lastResultRaw.clear();
+      }
      }
     }
     else if (j["result"].is_string())
@@ -903,6 +923,10 @@ namespace
        parsed = true;
        normalized = inner;
       }
+      catch (const std::bad_alloc&)
+      {
+       throw; // 内存不足不是“JSON 格式错误”，交给外层按内部错误处理
+      }
       catch (...)
       {
        // 兼容旧版服务端返回的非标准类 JSON 文本。
@@ -916,6 +940,10 @@ namespace
          normalized = std::move(loose);
         }
        }
+       catch (const std::bad_alloc&)
+       {
+        throw;
+       }
        catch (...)
        {
         parsed = false;
@@ -923,16 +951,19 @@ namespace
       }
       if (!parsed || !parsedResult.is_object() || !HasScoringFields(parsedResult))
       {
-       // 不立即判死：可能只是某个中间帧异常，后续还有合法最终结果。
-       // 但若当前就是 final=1 的最终帧，不能把此前中间帧的旧结果当成最终成功结果返回。
-       state.resultParseError = true;
+       // 单个异常中间帧不应覆盖此前已经拿到的有效结果；但当前是 final=1 且显式带坏 result 时，
+       // 必须清空旧结果，不能让之前中间帧的分数冒充最终结果。
        state.error = L"评测结果解析失败（result 不是合法评测 JSON）";
        frameResultError = true;
-       if (finalFlag == 1)
+       if (finalFlag == 1 || !state.hasResult)
        {
-        state.hasResult = false;
-        state.lastResult = nlohmann::json();
-        state.lastResultRaw.clear();
+        state.resultParseError = true;
+        if (finalFlag == 1)
+        {
+         state.hasResult = false;
+         state.lastResult = nlohmann::json();
+         state.lastResultRaw.clear();
+        }
        }
       }
       else
@@ -948,14 +979,17 @@ namespace
     }
     else
     {
-     state.resultParseError = true;
      state.error = L"评测结果格式异常（result 不是对象或字符串）";
      frameResultError = true;
-     if (finalFlag == 1)
+     if (finalFlag == 1 || !state.hasResult)
      {
-      state.hasResult = false;
-      state.lastResult = nlohmann::json();
-      state.lastResultRaw.clear();
+      state.resultParseError = true;
+      if (finalFlag == 1)
+      {
+       state.hasResult = false;
+       state.lastResult = nlohmann::json();
+       state.lastResultRaw.clear();
+      }
      }
     }
    }
@@ -1001,11 +1035,21 @@ namespace
     state.okSeen = true;
    }
   }
+  catch (const std::bad_alloc&)
+  {
+   // 内存不足属于内部错误，不能伪装成 JSON 解析失败继续等待后续帧。
+   state.failed = true;
+   state.error = L"评测结果解析失败：内存不足";
+  }
   catch (...)
   {
    // 记录损坏帧，后续若始终没有合法 result，用户能看到更具体的解析错误；若后面还有合法帧会覆盖该标记。
-   state.resultParseError = true;
-   state.error = L"评测结果解析失败（服务端返回了无法解析的 JSON 帧）";
+   // 已经拿到有效结果时，单个无法解析的中间帧不覆盖它；最终帧显式带坏 result 的分支仍会清空旧结果。
+   if (!state.hasResult)
+   {
+    state.resultParseError = true;
+    state.error = L"评测结果解析失败（服务端返回了无法解析的 JSON 帧）";
+   }
   }
  }
 
@@ -1052,7 +1096,42 @@ namespace
  }
 
  // 异常展开时也保证关闭 WinHTTP 句柄；析构顺序按“先 WebSocket、再 request/connect/session”。
- struct WinHttpHandleGuard
+ // WinHTTP WebSocket 关闭帧的 payload 按 RFC 6455：前 2 字节为网络字节序关闭码，其后为 UTF-8 原因。
+std::wstring DescribeWebSocketCloseBuffer(const BYTE* data, DWORD bytesRead)
+{
+ if (!data || bytesRead == 0) return L"";
+ std::wstring detail;
+ if (bytesRead >= 2)
+ {
+  const unsigned code = (static_cast<unsigned>(data[0]) << 8) | static_cast<unsigned>(data[1]);
+  detail = L"关闭码 " + std::to_wstring(code);
+ }
+ if (bytesRead > 2)
+ {
+  const std::string reasonRaw(reinterpret_cast<const char*>(data + 2),
+                              static_cast<size_t>(bytesRead - 2));
+  std::string reason = Utf8Prefix(reasonRaw, 512);
+  size_t b = 0, e = reason.size();
+  while (b < e && (reason[b] == ' ' || reason[b] == '\t' || reason[b] == '\r' || reason[b] == '\n')) ++b;
+  while (e > b && (reason[e - 1] == ' ' || reason[e - 1] == '\t' || reason[e - 1] == '\r' || reason[e - 1] == '\n')) --e;
+  if (e > b)
+  {
+   std::wstring reasonW = Utf8ToWide(reason.substr(b, e - b));
+   for (auto& ch : reasonW)
+   {
+    if (ch < 0x20 || ch == 0x7F) ch = L' ';
+   }
+   if (reasonW.find_first_not_of(L' ') != std::wstring::npos)
+   {
+    if (!detail.empty()) detail += L"，";
+    detail += L"原因：" + reasonW;
+   }
+  }
+ }
+ return detail;
+}
+
+struct WinHttpHandleGuard
  {
   HINTERNET* handle = nullptr;
   bool webSocket = false;
@@ -1233,6 +1312,7 @@ namespace
   {
    SoeReceiveState hs;
    std::string handshakeText;
+   std::wstring handshakeCloseDetail;
    while (!hs.failed && !hs.okSeen && !hs.hasResult && !hs.finalSeen)
    {
     if (::GetTickCount64() >= totalDeadline)
@@ -1252,7 +1332,8 @@ namespace
     }
     if (bufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE)
     {
-     // 连接在握手响应前被关闭；若此前已解析到错误信息，下面统一返回。
+     // 连接在握手响应前被关闭；记录关闭码/原因，若此前已解析到错误信息，下面统一返回。
+     handshakeCloseDetail = DescribeWebSocketCloseBuffer(buf, bytesRead);
      break;
     }
     if (bufferType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
@@ -1280,6 +1361,7 @@ namespace
    if (!hs.okSeen && !hs.hasResult && !hs.finalSeen)
    {
     res.error = L"WebSocket 握手未收到服务端确认（连接被关闭）";
+    if (!handshakeCloseDetail.empty()) res.error += L"（" + handshakeCloseDetail + L"）";
     goto cleanup;
    }
    // 若握手帧本身已携带评测结果或 final 标记，需要合并到结果状态；
@@ -1357,6 +1439,7 @@ namespace
   {
    std::string textBuf = std::move(pendingText);
    bool connectionClosed = false;
+   std::wstring closeDetail;
 
    for (;;)
    {
@@ -1385,6 +1468,7 @@ namespace
     if (bufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE)
     {
      connectionClosed = true;
+     closeDetail = DescribeWebSocketCloseBuffer(buf, bytesRead);
      break;
     }
 
@@ -1419,6 +1503,7 @@ namespace
     if (rx.resultParseError && !rx.hasResult && !rx.error.empty()) res.error = rx.error;
     else if (connectionClosed) res.error = L"连接在返回最终评测结果前关闭（未收到 final=1）";
     else res.error = L"未收到 final=1 最终结束标识，评测结果不完整";
+    if (!closeDetail.empty()) res.error += L"（" + closeDetail + L"）";
     goto cleanup;
    }
 
@@ -1471,13 +1556,27 @@ bool IsValidPcmWavForEval(const std::vector<uint8_t>& wav)
  };
  bool hasFmt = false;
  bool hasData = false;
+ uint16_t channels = 0;
+ uint16_t blockAlign = 0;
+ uint16_t bits = 0;
+ uint32_t sampleRate = 0;
+ uint32_t avgBytesPerSec = 0;
+ uint32_t dataSize = 0;
  size_t pos = 12;
  while (pos + 8 <= wav.size())
  {
-  const uint32_t chunkSize = u32(pos + 4);
   const size_t payload = pos + 8;
-  if (chunkSize > wav.size() - payload) return false;
-  if (wav[pos] == 'f' && wav[pos + 1] == 'm' && wav[pos + 2] == 't' && wav[pos + 3] == ' ' && chunkSize >= 16)
+  const size_t available = wav.size() - payload;
+  uint32_t chunkSize = u32(pos + 4);
+  const bool isFmt = (wav[pos] == 'f' && wav[pos + 1] == 'm' && wav[pos + 2] == 't' && wav[pos + 3] == ' ');
+  const bool isData = (wav[pos] == 'd' && wav[pos + 1] == 'a' && wav[pos + 2] == 't' && wav[pos + 3] == 'a');
+  // 与 main.cpp 的 ParseWavData 保持一致：data 块截断直接判坏；其它块的尾部截断按可用长度继续解析。
+  if (static_cast<size_t>(chunkSize) > available)
+  {
+   if (isData) return false;
+   chunkSize = static_cast<uint32_t>(available);
+  }
+  if (isFmt && chunkSize >= 16)
   {
    uint16_t tag = u16(payload);
    if (tag == WAVE_FORMAT_EXTENSIBLE)
@@ -1492,27 +1591,36 @@ bool IsValidPcmWavForEval(const std::vector<uint8_t>& wav)
     tag = WAVE_FORMAT_PCM;
    }
    if (tag != WAVE_FORMAT_PCM) return false;
-   const uint16_t channels = u16(payload + 2);
-   const uint32_t rate = u32(payload + 4);
-   const uint32_t avg = u32(payload + 8);
-   const uint16_t block = u16(payload + 12);
-   const uint16_t bits = u16(payload + 14);
-   if (channels == 0 || rate == 0 || block == 0 || bits == 0 || (bits % 8) != 0) return false;
-   if (static_cast<uint32_t>(channels) * static_cast<uint32_t>(bits / 8) != block) return false;
-   if (static_cast<uint64_t>(rate) * block != avg) return false;
+   channels = u16(payload + 2);
+   sampleRate = u32(payload + 4);
+   avgBytesPerSec = u32(payload + 8);
+   blockAlign = u16(payload + 12);
+   bits = u16(payload + 14);
    hasFmt = true;
   }
-  else if (wav[pos] == 'd' && wav[pos + 1] == 'a' && wav[pos + 2] == 't' && wav[pos + 3] == 'a')
+  else if (isData)
   {
-   if (chunkSize == 0) return false;
+   dataSize = chunkSize;
    hasData = true;
   }
-  const size_t next = payload + static_cast<size_t>(chunkSize) + (chunkSize & 1u);
-  if (next <= pos) return false;
+  const size_t next = payload + static_cast<size_t>(chunkSize) + static_cast<size_t>(chunkSize & 1u);
+  if (next <= pos) break;
   pos = next;
   if (hasFmt && hasData) break;
  }
- return hasFmt && hasData;
+ if (!hasFmt || !hasData) return false;
+ if (channels == 0 || sampleRate == 0) return false;
+ if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return false;
+ const uint32_t expectedBlock = static_cast<uint32_t>(channels) * static_cast<uint32_t>(bits / 8u);
+ if (expectedBlock == 0 || expectedBlock > 0xFFFFu) return false;
+ if (blockAlign == 0) blockAlign = static_cast<uint16_t>(expectedBlock);
+ else if (blockAlign != expectedBlock) return false;
+ const uint64_t expectedAvg = static_cast<uint64_t>(sampleRate) * blockAlign;
+ if (expectedAvg > 0xFFFFFFFFull) return false;
+ if (avgBytesPerSec == 0) avgBytesPerSec = static_cast<uint32_t>(expectedAvg);
+ else if (avgBytesPerSec != expectedAvg) return false;
+ if (dataSize == 0 || (dataSize % blockAlign) != 0) return false;
+ return true;
 }
 
 } // namespace
