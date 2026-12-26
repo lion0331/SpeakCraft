@@ -23,7 +23,7 @@ struct EvalConfig
 struct LlmConfig
 {
  std::wstring apiKey;
- std::wstring endpoint = L"https://dashscope.aliyuncs.com/compatible-mode/v1";
+ std::wstring endpoint = L"https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
  std::wstring model = L"qwen-omni-flash";
  std::wstring modelType = L"auto"; // auto / text / multimodal
  int timeoutMs = 120000;

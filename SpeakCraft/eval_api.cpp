@@ -285,7 +285,7 @@ namespace
   {
    // 只接受开头处的 https:// 或 wss://；host/path://evil、http://、ws:// 等都不允许，
    // 因为实际连接固定使用 TLS（WINHTTP_FLAG_SECURE），校验的主机必须与连接语义一致。
-   if (scheme == 0) return fail();
+   if (scheme != 0) return fail();
    std::wstring schemeName = ep.substr(0, scheme);
    for (auto& ch : schemeName)
    {
@@ -866,7 +866,11 @@ namespace
    auto j = nlohmann::json::parse(text);
    if (!j.is_object()) return;
 
-   const int finalFlag = ReadIntField(j, "final", 0);
+   int finalFlag = 0;
+   if (j.contains("final") && j["final"].is_boolean())
+    finalFlag = j["final"].get<bool>() ? 1 : 0;
+   else
+    finalFlag = ReadIntField(j, "final", 0);
    const bool hasExplicitCode = j.contains("code") && !j["code"].is_null();
    bool hasMessageText = false;
    if (j.contains("message") && j["message"].is_string())
@@ -1326,6 +1330,13 @@ struct WinHttpHandleGuard
    res.error = L"WinHttpWebSocketCompleteUpgrade 失败，错误码 " + std::to_wstring(::GetLastError());
    goto cleanup;
   }
+  // 失败/异常清理路径会由句柄守卫发送关闭帧并等待对端响应；
+  // 收紧 WebSocket 关闭超时，避免默认约 10 秒的等待拖慢错误返回、超出评测总超时。
+  {
+   DWORD closeTimeoutMs = 1000;
+   ::WinHttpSetOption(hWebSocket, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT,
+                      &closeTimeoutMs, sizeof(closeTimeoutMs));
+  }
 
   // 升级成功后服务端会先返回一条 JSON 握手响应：
   // {"code":0,"message":"success",...} 表示鉴权通过；鉴权/参数失败时返回非 0 code
@@ -1721,6 +1732,12 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
    }
   }
 
+  if (appId == 0)
+  {
+   res.error = L"AppId格式错误，必须是有效的数字";
+   return res;
+  }
+
   if (wavData.size() <= 44)
   {
    res.error = L"wav音频数据为空或太短";
@@ -1729,11 +1746,6 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
   if (!IsValidPcmWavForEval(wavData))
   {
    res.error = L"wav音频数据格式无效（需要 PCM WAV，且包含完整的 fmt/data 块）";
-   return res;
-  }
-  if (appId == 0)
-  {
-   res.error = L"AppId不能为空";
    return res;
   }
   if (cfg.secretId.empty() || cfg.secretKey.empty())

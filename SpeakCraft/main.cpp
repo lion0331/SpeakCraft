@@ -1143,7 +1143,8 @@ namespace
 				{
 					::Sleep(20);
 				}
-				const DWORD flags = std::atomic_ref<DWORD>(hdr.dwFlags).load(std::memory_order_relaxed);
+				const DWORD flags = static_cast<DWORD>(::InterlockedCompareExchange(
+					reinterpret_cast<volatile LONG*>(&hdr.dwFlags), 0, 0));
 				if (flags & WHDR_DONE) break;
 			}
 
@@ -1278,7 +1279,7 @@ namespace
 				return 0;
 			}
 
-			// 轮询 WHDR_DONE，同时检查停止事件。dwFlags 由音频驱动线程写入，用原子读取避免数据竞争。
+			// 轮询 WHDR_DONE，同时检查停止事件。dwFlags 由音频驱动线程写入，用 Interlocked 原子读取避免撕裂/数据竞争。
 			bool stopped = false;
 			for (;;)
 			{
@@ -1295,7 +1296,8 @@ namespace
 				{
 					::Sleep(20);
 				}
-				const DWORD flags = std::atomic_ref<DWORD>(hdr.dwFlags).load(std::memory_order_relaxed);
+				const DWORD flags = static_cast<DWORD>(::InterlockedCompareExchange(
+					reinterpret_cast<volatile LONG*>(&hdr.dwFlags), 0, 0));
 				if (flags & WHDR_DONE)
 				{
 					break;
@@ -1623,7 +1625,9 @@ namespace
 			first = false;
 			out += line;
 		}
-		return out.empty() ? raw : out;
+		return out.empty()
+			? (raw.find_first_not_of(L" \t\r\n") == std::wstring::npos ? std::wstring() : raw)
+			: out;
 	}
 
 	// ---- 后台处理 -------------------------------------------------------------
@@ -2168,8 +2172,8 @@ namespace
 
 	void FinalizeRecording(HWND hwnd)
 	{
-		// 录音线程尚未真正退出时不要强关句柄，也不要提前允许下一次录音；保留定时器继续等待。
-		if (!g_recorder.WaitUntilFinished(2000))
+		// 录音线程尚未真正退出时不要阻塞 UI 线程，也不要提前允许下一次录音；保留定时器继续轮询等待。
+		if (!g_recorder.WaitUntilFinished(0))
 		{
 			SetStatus(hwnd, L"录音线程正在收尾，请稍候…");
 			return;

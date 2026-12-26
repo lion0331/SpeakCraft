@@ -228,8 +228,10 @@ struct WinHttpHandleGuard {
 HttpResponse HttpPost(const std::wstring& url,
  const std::vector<std::pair<std::string, std::string>>& headers,
  const std::string& body,
- DWORD timeoutMs) {
+ DWORD timeoutMs,
+ bool* requestAttempted) {
  HttpResponse result;
+ if (requestAttempted) *requestAttempted = false;
  UrlParts parts;
  if (!ParseUrl(url, parts)) {
  result.error = L"URL 格式错误: " + RedactUrlForDisplay(url);
@@ -342,6 +344,7 @@ HttpResponse HttpPost(const std::wstring& url,
  result.error = L"请求体过大，无法发送";
  return result;
  }
+ if (requestAttempted) *requestAttempted = true;
  BOOL sent = ::WinHttpSendRequest(hRequest,
  WINHTTP_NO_ADDITIONAL_HEADERS,
  0,

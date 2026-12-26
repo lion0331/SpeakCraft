@@ -515,6 +515,7 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
  };
  bool moved = false;
+ bool clearedReadonlyForReplace = false;
  for (int attempt = 1; attempt <= 3 && !moved; ++attempt) {
   moved = replaceTarget();
   if (!moved && attempt < 3) ::Sleep(50u * static_cast<DWORD>(attempt));
@@ -526,12 +527,17 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
   if (targetAttrs != INVALID_FILE_ATTRIBUTES &&
    (targetAttrs & FILE_ATTRIBUTE_READONLY) != 0) {
    if (::SetFileAttributesW(iniPath.c_str(), targetAttrs & ~FILE_ATTRIBUTE_READONLY)) {
+    clearedReadonlyForReplace = true;
     moved = replaceTarget();
     if (!moved) ::SetFileAttributesW(iniPath.c_str(), targetAttrs);
    }
   }
  }
  if (moved) {
+  // 只读属性是用户主动设置的，替换成功后恢复原属性，保持“临时清除”的语义。
+  if (clearedReadonlyForReplace && attrs != INVALID_FILE_ATTRIBUTES) {
+   ::SetFileAttributesW(iniPath.c_str(), attrs);
+  }
   FlushIniCache(iniPath);
   // 只有正式文件替换成功后才清除“解密失败”标记，避免保存失败却让界面误以为密钥已恢复。
   if (clearSecretId) g_decryptFailedSecretId = false;

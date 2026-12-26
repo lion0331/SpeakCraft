@@ -133,9 +133,11 @@ bool ParseLessonFile(const std::string& text, std::vector<Lesson>& out) {
             const nlohmann::json& s = sents[k];
             if (s.is_string()) {
                 std::wstring sentence = nlohmann::utf8_to_wide(s.get<std::string>());
-                // 跳过空句或纯空白句，避免导航停在无法朗读/评测的空条目上。
+                // 跳过空句或纯空白句，去掉首尾空白，避免导航停在空条目或朗读时带多余空白。
                 const size_t b = sentence.find_first_not_of(L" \t\r\n");
                 if (b != std::wstring::npos) {
+                    const size_t e = sentence.find_last_not_of(L" \t\r\n");
+                    sentence = sentence.substr(b, e - b + 1);
                     lesson.sentences.push_back(std::move(sentence));
                 }
             }

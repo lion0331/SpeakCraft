@@ -80,9 +80,15 @@ std::wstring NormalizeEndpoint(const std::wstring& endpoint) {
   path = L"/compatible-mode/v1";
  }
  // 只填到 /compatible-mode 时同样补上 /v1，避免拼成 /compatible-mode/chat/completions。
- std::wstring lowerPath = ToLower(path);
+ // 用户按普通 OpenAI 习惯只填 /v1（或 /v1/chat/completions）时，同样补全为百炼兼容路径，
+ // 避免请求落到不存在的 https://dashscope.aliyuncs.com/v1/chat/completions。
+ const std::wstring lowerPath = ToLower(path);
  if (isDashScope && lowerPath == L"/compatible-mode") {
   path += L"/v1";
+ } else if (isDashScope && lowerPath == L"/v1") {
+  path = L"/compatible-mode/v1";
+ } else if (isDashScope && lowerPath == L"/v1/chat/completions") {
+  path = L"/compatible-mode/v1/chat/completions";
  }
 
  // 如果用户填的是 .../v1 之类的 base，则补 /chat/completions；
@@ -308,8 +314,8 @@ LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt, bool* reques
  }
 
  // 到这里还没发出任何网络请求；上面本地构造失败时 mayHaveBeenBilled 保持 false，调用方会退还额度。
- if (requestAttempted) *requestAttempted = true;
- HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs);
+ // 由 HttpPost 在真正调用 WinHttpSendRequest 前标记 requestAttempted。
+ HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs, requestAttempted);
  ParseCompletionResponse(http, L"大模型", result);
  return result;
 }
@@ -369,8 +375,9 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
    "\"messages\":[" + messages +
    "{\"role\":\"user\",\"content\":["
    "{\"type\":\"text\",\"text\":\"" + nlohmann::json::escape(text) + "\"},"
+   // Base64 字符集只含 A-Z a-z 0-9 + / =，不需要再次做 JSON 转义。
    "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" +
-   nlohmann::json::escape(audioBase64) + "\",\"format\":\"wav\"}}]}]}";
+   audioBase64 + "\",\"format\":\"wav\"}}]}]}";
 
   headers.emplace_back("Content-Type", "application/json");
   headers.emplace_back("Authorization", "Bearer " + nlohmann::wide_to_utf8(cfg.apiKey));
@@ -386,8 +393,8 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
  }
 
  // 到这里还没发出任何网络请求；上面本地构造失败时 mayHaveBeenBilled 保持 false，调用方会退还额度。
- if (requestAttempted) *requestAttempted = true;
- HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs);
+ // 由 HttpPost 在真正调用 WinHttpSendRequest 前标记 requestAttempted。
+ HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs, requestAttempted);
  ParseCompletionResponse(http, L"多模态大模型", result);
  return result;
 }
