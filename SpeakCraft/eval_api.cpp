@@ -1,5 +1,6 @@
 ﻿#include "eval_api.h"
 #include "config_ini.h"
+#include "wav_util.h"
 
 #include <windows.h>
 #include <mmreg.h>
@@ -1161,10 +1162,11 @@ struct WinHttpHandleGuard
  {
   HINTERNET* handle = nullptr;
   bool webSocket = false;
+  bool sendClose = true;
   ~WinHttpHandleGuard()
   {
    if (!handle || !*handle) return;
-   if (webSocket)
+   if (webSocket && sendClose)
     ::WinHttpWebSocketClose(*handle, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
    ::WinHttpCloseHandle(*handle);
    *handle = nullptr;
@@ -1208,8 +1210,9 @@ struct WinHttpHandleGuard
     return false;
    }
    // 每次接收前按总截止时间收紧超时，避免慢分片/中间帧把总耗时拖到超出配置值。
-   if (!::WinHttpSetTimeouts(hSession, rem, rem, rem, rem) ||
-       !::WinHttpSetTimeouts(hRequest, rem, rem, rem, rem))
+   // WebSocket 升级后 hRequest 已不是普通 HTTP 请求句柄，不再对它调用 WinHttpSetTimeouts；
+   // session 级接收超时继续约束后续接收，且不会因为升级后的请求句柄不支持下述设置而误报失败。
+   if (!::WinHttpSetTimeouts(hSession, rem, rem, rem, rem))
    {
     res.error = L"收紧网络超时失败，错误码 " + std::to_wstring(::GetLastError());
     return false;
@@ -1332,10 +1335,12 @@ struct WinHttpHandleGuard
   }
   // 失败/异常清理路径会由句柄守卫发送关闭帧并等待对端响应；
   // 收紧 WebSocket 关闭超时，避免默认约 10 秒的等待拖慢错误返回、超出评测总超时。
+  // 若系统不支持设置该选项，则清理时不再主动发送关闭帧，避免回退到默认长等待。
   {
    DWORD closeTimeoutMs = 1000;
-   ::WinHttpSetOption(hWebSocket, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT,
-                      &closeTimeoutMs, sizeof(closeTimeoutMs));
+   webSocketGuard.sendClose =
+    ::WinHttpSetOption(hWebSocket, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT,
+                       &closeTimeoutMs, sizeof(closeTimeoutMs)) != FALSE;
   }
 
   // 升级成功后服务端会先返回一条 JSON 握手响应：
@@ -1346,6 +1351,7 @@ struct WinHttpHandleGuard
    SoeReceiveState hs;
    std::string handshakeText;
    std::wstring handshakeCloseDetail;
+   std::vector<BYTE> recvBuf(8192);
    while (!hs.failed && !hs.okSeen && !hs.hasResult && !hs.finalSeen)
    {
     if (::GetTickCount64() >= totalDeadline)
@@ -1353,11 +1359,27 @@ struct WinHttpHandleGuard
      res.error = L"评测握手超时，未在设定总时长内收到服务端确认";
      goto cleanup;
     }
-    if (!applyRemainingTimeout()) goto cleanup;
-    BYTE buf[8192] = {};
     DWORD bytesRead = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
-    DWORD err = ::WinHttpWebSocketReceive(hWebSocket, buf, sizeof(buf), &bytesRead, &bufferType);
+    DWORD err = ERROR_SUCCESS;
+    for (;;)
+    {
+     if (!applyRemainingTimeout()) goto cleanup;
+     bytesRead = 0;
+     bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
+     err = ::WinHttpWebSocketReceive(hWebSocket, recvBuf.data(),
+                                     static_cast<DWORD>(recvBuf.size()), &bytesRead, &bufferType);
+     if (err == ERROR_INSUFFICIENT_BUFFER && recvBuf.size() < kMaxSoeBufferBytes)
+     {
+      // 单帧超过当前缓冲区时扩大后重试，避免把长握手/错误消息误判为网络失败。
+      const size_t doubledSize = recvBuf.size() * 2;
+      const size_t nextSize = doubledSize < kMaxSoeBufferBytes ? doubledSize : kMaxSoeBufferBytes;
+      if (nextSize <= recvBuf.size()) break;
+      try { recvBuf.resize(nextSize); } catch (...) { err = ERROR_NOT_ENOUGH_MEMORY; break; }
+      continue;
+     }
+     break;
+    }
     if (err != ERROR_SUCCESS)
     {
      res.error = L"读取握手响应失败，错误码 " + std::to_wstring(err);
@@ -1365,14 +1387,16 @@ struct WinHttpHandleGuard
     }
     if (bufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE)
     {
+     // 对端已主动关闭，守卫无需再发送关闭帧等待握手完成。
+     webSocketGuard.sendClose = false;
      // 连接在握手响应前被关闭；记录关闭码/原因，若此前已解析到错误信息，下面统一返回。
-     handshakeCloseDetail = DescribeWebSocketCloseBuffer(buf, bytesRead);
+     handshakeCloseDetail = DescribeWebSocketCloseBuffer(recvBuf.data(), bytesRead);
      break;
     }
     if (bufferType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
         bufferType == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE)
     {
-     handshakeText.append(reinterpret_cast<const char*>(buf), bytesRead);
+     handshakeText.append(reinterpret_cast<const char*>(recvBuf.data()), bytesRead);
      if (handshakeText.size() > kMaxSoeBufferBytes)
      {
       res.error = L"评测握手响应数据过大，已中止";
@@ -1453,6 +1477,8 @@ struct WinHttpHandleGuard
                                       static_cast<DWORD>(audio.size()));
    if (err != ERROR_SUCCESS)
    {
+    // 连接已异常，清理时不再尝试完整关闭握手。
+    webSocketGuard.sendClose = false;
     res.error = L"发送音频数据失败，错误码 " + std::to_wstring(err);
     goto cleanup;
    }
@@ -1464,6 +1490,7 @@ struct WinHttpHandleGuard
                                 static_cast<DWORD>(strlen(kEndMessage)));
    if (err != ERROR_SUCCESS)
    {
+    webSocketGuard.sendClose = false;
     res.error = L"发送结束标识失败，错误码 " + std::to_wstring(err);
     goto cleanup;
    }
@@ -1473,6 +1500,7 @@ struct WinHttpHandleGuard
    std::string textBuf = std::move(pendingText);
    bool connectionClosed = false;
    std::wstring closeDetail;
+   std::vector<BYTE> recvBuf(65536);
 
    for (;;)
    {
@@ -1482,11 +1510,27 @@ struct WinHttpHandleGuard
      res.error = L"接收评测结果超时（超过设定的总超时时间）";
      goto cleanup;
     }
-    if (!applyRemainingTimeout()) goto cleanup;
-    BYTE buf[65536] = {};
     DWORD bytesRead = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
-    DWORD err = ::WinHttpWebSocketReceive(hWebSocket, buf, sizeof(buf), &bytesRead, &bufferType);
+    DWORD err = ERROR_SUCCESS;
+    for (;;)
+    {
+     if (!applyRemainingTimeout()) goto cleanup;
+     bytesRead = 0;
+     bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
+     err = ::WinHttpWebSocketReceive(hWebSocket, recvBuf.data(),
+                                     static_cast<DWORD>(recvBuf.size()), &bytesRead, &bufferType);
+     if (err == ERROR_INSUFFICIENT_BUFFER && recvBuf.size() < kMaxSoeBufferBytes)
+     {
+      // 长句子的逐词 JSON 可能超过初始缓冲区，扩容后继续接收，避免误报网络错误。
+      const size_t doubledSize = recvBuf.size() * 2;
+      const size_t nextSize = doubledSize < kMaxSoeBufferBytes ? doubledSize : kMaxSoeBufferBytes;
+      if (nextSize <= recvBuf.size()) break;
+      try { recvBuf.resize(nextSize); } catch (...) { err = ERROR_NOT_ENOUGH_MEMORY; break; }
+      continue;
+     }
+     break;
+    }
     if (err != ERROR_SUCCESS)
     {
      // 只有已收到 final=1 才算正常结束；仅收到中间 result 时连接超时/断开都按失败处理。
@@ -1500,15 +1544,16 @@ struct WinHttpHandleGuard
 
     if (bufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE)
     {
+     webSocketGuard.sendClose = false;
      connectionClosed = true;
-     closeDetail = DescribeWebSocketCloseBuffer(buf, bytesRead);
+     closeDetail = DescribeWebSocketCloseBuffer(recvBuf.data(), bytesRead);
      break;
     }
 
     if (bufferType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
         bufferType == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE)
     {
-     textBuf.append(reinterpret_cast<const char*>(buf), bytesRead);
+     textBuf.append(reinterpret_cast<const char*>(recvBuf.data()), bytesRead);
      if (textBuf.size() > kMaxSoeBufferBytes)
      {
       res.error = L"评测响应数据过大（未形成完整 JSON），已中止";
@@ -1576,84 +1621,8 @@ cleanup:
 bool IsValidPcmWavForEval(const std::vector<uint8_t>& wav)
 {
  if (wav.size() < 44) return false;
- if (wav[0] != 'R' || wav[1] != 'I' || wav[2] != 'F' || wav[3] != 'F') return false;
- if (wav[8] != 'W' || wav[9] != 'A' || wav[10] != 'V' || wav[11] != 'E') return false;
- auto u16 = [&wav](size_t off) -> uint16_t {
-  return static_cast<uint16_t>(wav[off]) | (static_cast<uint16_t>(wav[off + 1]) << 8);
- };
- auto u32 = [&wav](size_t off) -> uint32_t {
-  return static_cast<uint32_t>(wav[off]) |
-   (static_cast<uint32_t>(wav[off + 1]) << 8) |
-   (static_cast<uint32_t>(wav[off + 2]) << 16) |
-   (static_cast<uint32_t>(wav[off + 3]) << 24);
- };
- bool hasFmt = false;
- bool hasData = false;
- uint16_t channels = 0;
- uint16_t blockAlign = 0;
- uint16_t bits = 0;
- uint32_t sampleRate = 0;
- uint32_t avgBytesPerSec = 0;
- uint32_t dataSize = 0;
- size_t pos = 12;
- while (pos + 8 <= wav.size())
- {
-  const size_t payload = pos + 8;
-  const size_t available = wav.size() - payload;
-  uint32_t chunkSize = u32(pos + 4);
-  const bool isFmt = (wav[pos] == 'f' && wav[pos + 1] == 'm' && wav[pos + 2] == 't' && wav[pos + 3] == ' ');
-  const bool isData = (wav[pos] == 'd' && wav[pos + 1] == 'a' && wav[pos + 2] == 't' && wav[pos + 3] == 'a');
-  // 与 main.cpp 的 ParseWavData 保持一致：data 块截断直接判坏；其它块的尾部截断按可用长度继续解析。
-  if (static_cast<size_t>(chunkSize) > available)
-  {
-   if (isData) return false;
-   chunkSize = static_cast<uint32_t>(available);
-  }
-  if (isFmt && chunkSize >= 16)
-  {
-   uint16_t tag = u16(payload);
-   if (tag == WAVE_FORMAT_EXTENSIBLE)
-   {
-    if (chunkSize < 40 || u16(payload + 16) < 22) return false;
-    static const uint8_t kPcmSubFormat[16] = {
-     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-     0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
-    };
-    for (size_t i = 0; i < 16; ++i)
-     if (wav[payload + 24 + i] != kPcmSubFormat[i]) return false;
-    tag = WAVE_FORMAT_PCM;
-   }
-   if (tag != WAVE_FORMAT_PCM) return false;
-   channels = u16(payload + 2);
-   sampleRate = u32(payload + 4);
-   avgBytesPerSec = u32(payload + 8);
-   blockAlign = u16(payload + 12);
-   bits = u16(payload + 14);
-   hasFmt = true;
-  }
-  else if (isData)
-  {
-   dataSize = chunkSize;
-   hasData = true;
-  }
-  const size_t next = payload + static_cast<size_t>(chunkSize) + static_cast<size_t>(chunkSize & 1u);
-  if (next <= pos) break;
-  pos = next;
-  if (hasFmt && hasData) break;
- }
- if (!hasFmt || !hasData) return false;
- if (channels == 0 || sampleRate == 0) return false;
- if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return false;
- const uint32_t expectedBlock = static_cast<uint32_t>(channels) * static_cast<uint32_t>(bits / 8u);
- if (expectedBlock == 0 || expectedBlock > 0xFFFFu) return false;
- if (blockAlign == 0) blockAlign = static_cast<uint16_t>(expectedBlock);
- else if (blockAlign != expectedBlock) return false;
- const uint64_t expectedAvg = static_cast<uint64_t>(sampleRate) * blockAlign;
- if (expectedAvg > 0xFFFFFFFFull) return false;
- if (avgBytesPerSec == 0) avgBytesPerSec = static_cast<uint32_t>(expectedAvg);
- else if (avgBytesPerSec != expectedAvg) return false;
- if (dataSize == 0 || (dataSize % blockAlign) != 0) return false;
- return true;
+ speakcraft::PcmWavInfo info;
+ return speakcraft::ParsePcmWav(wav, info);
 }
 
 } // namespace

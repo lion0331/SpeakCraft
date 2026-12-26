@@ -394,26 +394,8 @@ HttpResponse HttpPost(const std::wstring& url,
  &contentLength,
  &contentLengthSize,
  WINHTTP_NO_HEADER_INDEX) != FALSE;
- // 只有明确看到压缩编码头时才跳过解压后的长度比较；未压缩响应保持完整校验。
- // （WinHTTP 自动解压后若移除了 Content-Encoding，后续会通过读取错误/上层 JSON 解析兜底。）
- bool encodedResponse = false;
- {
-  wchar_t encoding[64] = {};
-  DWORD encodingSize = sizeof(encoding);
-  BOOL encOk = ::WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_ENCODING,
-   WINHTTP_HEADER_NAME_BY_INDEX, encoding, &encodingSize, WINHTTP_NO_HEADER_INDEX);
-  if (encOk != FALSE)
-  {
-   const std::wstring enc = LowerWide(std::wstring(encoding));
-   encodedResponse = !enc.empty() && enc != L"identity";
-  }
-  else if (::GetLastError() == ERROR_INSUFFICIENT_BUFFER && encodingSize > 0)
-  {
-   // Content-Encoding 头部较长导致固定缓冲区不够时，不能当成未压缩响应；
-   // 否则 WinHTTP 自动解压后仍按压缩后的 Content-Length 校验会误报截断。
-   encodedResponse = true;
-  }
- }
+ // Content-Length 只用于提前拒绝超大响应。自动解压后其数值可能仍是压缩前长度，
+ // 不能再用它和已解压的 body 比较；读取中断由 WinHttpReadData 失败兜底，截断正文由上层 JSON 解析兜底。
  if (hasContentLength && contentLength > kMaxResponseBytes) {
  result.error = L"响应体过大: " + std::to_wstring(contentLength) + L" 字节";
  return result;
@@ -470,13 +452,6 @@ HttpResponse HttpPost(const std::wstring& url,
  } while (available > 0);
 
  if (!readOk) return result;
-
- // 若响应带有 Content-Length 且不是压缩编码，校验是否已读取完整。
- if (hasContentLength && !encodedResponse && result.body.size() < static_cast<size_t>(contentLength)) {
- result.error = L"响应体不完整: 已接收 " + std::to_wstring(result.body.size()) +
-  L" 字节, 应为 " + std::to_wstring(contentLength) + L" 字节";
- return result;
- }
 
  result.ok = true;
  return result;

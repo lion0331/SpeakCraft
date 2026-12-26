@@ -69,16 +69,12 @@ struct WasapiRecorder::ThreadContext {
 
 WasapiRecorder::~WasapiRecorder() {
     Stop();
-    // 正常情况下线程会在几十毫秒内退出。极端驱动卡死超过 15 秒时，强杀线程后不再访问
-    // WasapiRecorder 本身：线程只持有 SharedState 的 shared_ptr，因此即使终止尚未彻底完成，
-    // 也不会在关闭事件或析构成员后发生释放后使用。无法回收的引用/句柄由进程退出统一回收。
+    // 正常情况下线程会在几十毫秒内退出。极端驱动卡死时不使用 TerminateThread：
+    // 强杀会跳过线程栈上的局部析构，可能遗留 COM/共享状态引用或锁。线程只持有 SharedState
+    // 的 shared_ptr，且不访问 WasapiRecorder 本身；因此这里有限等待后直接关闭线程句柄并释放
+    // 成员引用，未退出的线程继续持有自己的 SharedState 引用，由进程退出统一回收。
     if (m_thread) {
-        const bool exited = ::WaitForSingleObject(m_thread, 15000) == WAIT_OBJECT_0;
-        if (!exited) {
-            ::TerminateThread(m_thread, 1);
-            // 给系统一点时间完成线程终止；无论是否等到，线程都不再访问本对象。
-            ::WaitForSingleObject(m_thread, 2000);
-        }
+        ::WaitForSingleObject(m_thread, 2000);
         ::CloseHandle(m_thread);
         m_thread = nullptr;
     }

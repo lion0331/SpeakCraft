@@ -30,6 +30,7 @@
 #include "eval_api.h"
 #include "json.hpp"
 #include "llm_api.h"
+#include "wav_util.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -52,10 +53,15 @@ namespace
 	constexpr UINT WM_APP_SPEECH_STOPPED = WM_APP + 10;
 	constexpr UINT WM_APP_RECORD_PLAY_STOPPED = WM_APP + 11;
 	constexpr UINT_PTR kRecordPollTimer = 1;
+	// 界面线程等待音频线程退出的上限，避免驱动异常时冻结数秒；超时后保留句柄并提示稍后重试。
+	constexpr DWORD kAudioStopWaitMs = 1500;
+	// 后台线程发出完成/错误消息后通常立刻退出；界面只做极短回收，超时则留给后续操作再回收。
+	constexpr DWORD kThreadRecycleWaitMs = 200;
 	// 录音线程异常看门狗：超过 25 秒仍在录制，或手动停止后超过 10 秒仍未退出，就在状态栏提示。
 	ULONGLONG g_recordStartTick = 0;
 	ULONGLONG g_recordStopTick = 0;
 	bool g_recordHangWarned = false;
+	bool g_recordFinalizeWaiting = false;
 
 	HINSTANCE g_hInst = nullptr;
 
@@ -111,12 +117,7 @@ namespace
 		std::wstring text;
 	};
 
-	struct WavInfo
-	{
-		WAVEFORMATEX wf{};
-		size_t dataOffset = 0;
-		DWORD dataSize = 0;
-	};
+	using WavInfo = speakcraft::PcmWavInfo;
 	// 播放线程的 PCM 与 WAVEHDR 必须一起存活到音频驱动明确归还缓冲区为止。
 	// 若 CloseWaveOutSafely 重试后仍无法关闭设备，线程会故意保留整个对象到进程退出，
 	// 避免栈上 WAVEHDR / 堆上 PCM 在驱动仍引用时被销毁造成释放后使用。
@@ -429,7 +430,7 @@ namespace
 	bool StopSpeaking(HWND hwnd, bool resetButton)
 	{
 		if (g_speechStopEvent) ::SetEvent(g_speechStopEvent);
-		if (!WaitAndReleaseHandle(g_speechThread, 5000)) return false;
+		if (!WaitAndReleaseHandle(g_speechThread, kAudioStopWaitMs)) return false;
 		g_speaking = false;
 		if (resetButton && hwnd)
 		{
@@ -539,7 +540,7 @@ namespace
 		if (g_playStopEvent) ::SetEvent(g_playStopEvent);
 
 		// 等待超时也不要关闭仍在运行的线程句柄，否则会留下使用已释放事件的孤儿线程。
-		if (!WaitAndReleaseHandle(g_playThread, 5000)) return false;
+		if (!WaitAndReleaseHandle(g_playThread, kAudioStopWaitMs)) return false;
 
 		g_playingRecording = false;
 		if (hwnd)
@@ -549,123 +550,10 @@ namespace
 		return true;
 	}
 
-	// 解析 WAV 的 fmt / data 块，不再假设 PCM 一定紧跟在 44 字节头之后。
+	// 解析 WAV 的 fmt / data 块，复用 wav_util.h 的公共实现，避免与评测校验规则漂移。
 	bool ParseWavData(const std::vector<uint8_t>& wav, WavInfo& info)
 	{
-		info = WavInfo{}; // 解析失败或复用时不能残留上一次的 fmt/data 字段
-		if (wav.size() < 12 ||
-			std::memcmp(wav.data(), "RIFF", 4) != 0 ||
-			std::memcmp(wav.data() + 8, "WAVE", 4) != 0)
-		{
-			return false;
-		}
-		auto rd16 = [&wav](size_t off) -> uint16_t {
-			return static_cast<uint16_t>(wav[off] | (static_cast<uint16_t>(wav[off + 1]) << 8));
-		};
-		auto rd32 = [&wav](size_t off) -> uint32_t {
-			return static_cast<uint32_t>(wav[off]) |
-				(static_cast<uint32_t>(wav[off + 1]) << 8) |
-				(static_cast<uint32_t>(wav[off + 2]) << 16) |
-				(static_cast<uint32_t>(wav[off + 3]) << 24);
-		};
-
-		bool hasFmt = false;
-		bool hasData = false;
-		size_t pos = 12;
-		while (pos + 8 <= wav.size())
-		{
-			const uint32_t declaredChunkSize = rd32(pos + 4);
-			const bool isDataChunk = std::memcmp(wav.data() + pos, "data", 4) == 0;
-			const size_t payload = pos + 8;
-			const size_t avail = wav.size() - payload;
-			uint32_t chunkSize = declaredChunkSize;
-			if (chunkSize > avail)
-			{
-				// data 块被截断时不能静默当成完整音频播放/评测；其它块仍可容忍尾部截断。
-				if (isDataChunk) return false;
-				chunkSize = static_cast<uint32_t>(avail);
-			}
-
-			if (std::memcmp(wav.data() + pos, "fmt ", 4) == 0 && chunkSize >= 16)
-			{
-				WAVEFORMATEX wf = {};
-				WORD formatTag = rd16(payload);
-				if (formatTag == WAVE_FORMAT_EXTENSIBLE)
-				{
-					// WAVEFORMATEXTENSIBLE：cbSize 必须至少覆盖 22 字节扩展，且 SubFormat 必须是 PCM GUID。
-					if (chunkSize < 40 || rd16(payload + 16) < 22) return false;
-					static const uint8_t kPcmSubFormat[16] = {
-						0x01, 0x00, 0x00, 0x00,
-						0x00, 0x00,
-						0x10, 0x00,
-						0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
-					};
-					if (std::memcmp(wav.data() + payload + 24, kPcmSubFormat, sizeof(kPcmSubFormat)) != 0)
-						return false;
-					formatTag = WAVE_FORMAT_PCM; // 规范化后按普通 PCM 播放/放大
-				}
-				wf.wFormatTag = formatTag;
-				wf.nChannels = rd16(payload + 2);
-				wf.nSamplesPerSec = rd32(payload + 4);
-				wf.nAvgBytesPerSec = rd32(payload + 8);
-				wf.nBlockAlign = rd16(payload + 12);
-				wf.wBitsPerSample = rd16(payload + 14);
-				wf.cbSize = 0;
-				info.wf = wf;
-				hasFmt = true;
-			}
-			else if (isDataChunk)
-			{
-				info.dataOffset = payload;
-				info.dataSize = chunkSize;
-				hasData = true;
-			}
-
-			size_t next = payload + static_cast<size_t>(chunkSize) + (chunkSize & 1u);
-			if (next <= pos) break;
-			pos = next;
-			if (hasFmt && hasData) break;
-		}
-
-		if (!hasFmt || !hasData || info.dataSize == 0) return false;
-		if (info.wf.wFormatTag != WAVE_FORMAT_PCM) return false;
-		if (info.wf.nChannels == 0 || info.wf.nSamplesPerSec == 0) return false;
-		if (info.wf.wBitsPerSample != 8 && info.wf.wBitsPerSample != 16 &&
-			info.wf.wBitsPerSample != 24 && info.wf.wBitsPerSample != 32)
-		{
-			return false;
-		}
-		if (info.wf.nBlockAlign == 0)
-		{
-			const uint32_t expectedBlockAlign =
-				static_cast<uint32_t>(info.wf.nChannels) * info.wf.wBitsPerSample / 8;
-			if (expectedBlockAlign == 0 || expectedBlockAlign > 0xFFFF) return false;
-			info.wf.nBlockAlign = static_cast<WORD>(expectedBlockAlign);
-		}
-		else
-		{
-			const uint32_t expectedBlockAlign =
-				static_cast<uint32_t>(info.wf.nChannels) * info.wf.wBitsPerSample / 8;
-			if (expectedBlockAlign == 0 || expectedBlockAlign > 0xFFFF ||
-				info.wf.nBlockAlign != expectedBlockAlign)
-			{
-				return false;
-			}
-		}
-		// 每个完整采样帧必须占 nBlockAlign 字节；尾部残留半帧说明 WAV 已损坏。
-		if (info.dataSize % info.wf.nBlockAlign != 0) return false;
-		const uint64_t expectedByteRate =
-			static_cast<uint64_t>(info.wf.nSamplesPerSec) * info.wf.nBlockAlign;
-		if (expectedByteRate == 0 || expectedByteRate > 0xFFFFFFFFull) return false;
-		if (info.wf.nAvgBytesPerSec == 0)
-		{
-			info.wf.nAvgBytesPerSec = static_cast<DWORD>(expectedByteRate);
-		}
-		else if (info.wf.nAvgBytesPerSec != expectedByteRate)
-		{
-			return false;
-		}
-		return info.dataOffset + info.dataSize <= wav.size();
+		return speakcraft::ParsePcmWav(wav, info);
 	}
 
 	// 读取 SAPI 语音 token 的 Attributes/Language（十六进制 LCID），判断主语言是否为英语。
@@ -1477,7 +1365,7 @@ namespace
 			stopped = true;
 		}
 		if (stopped && hwnd && !g_processing && !g_recorder.IsRecording())
-			SetStatus(hwnd, L"已停止播放。点击“朗读示范”可听标准发音。");
+			SetStatus(hwnd, L"已停止播放，点击“朗读示范”可听标准发音。");
 		return true;
 	}
 
@@ -1577,6 +1465,31 @@ namespace
 				i += 2;
 				continue;
 			}
+			// 保留行首 "* " 列表标记供后续统一成圆点；其余单个 * 强调符号去掉。
+			if (line[i] == L'*' && !(i == 0 && i + 1 < line.size() && line[i + 1] == L' '))
+			{
+				++i;
+				continue;
+			}
+			// 简单 Markdown 链接 [文字](地址) 转为“文字 (地址)”，避免编辑框里裸露方括号/圆括号。
+			if (line[i] == L'[')
+			{
+				const size_t closeLabel = line.find(L']', i + 1);
+				if (closeLabel != std::wstring::npos && closeLabel + 1 < line.size() &&
+					line[closeLabel + 1] == L'(')
+				{
+					const size_t closeUrl = line.find(L')', closeLabel + 2);
+					if (closeUrl != std::wstring::npos && closeLabel > i + 1 && closeUrl > closeLabel + 2)
+					{
+						cleaned.append(line, i + 1, closeLabel - i - 1);
+						cleaned += L" (";
+						cleaned.append(line, closeLabel + 2, closeUrl - closeLabel - 2);
+						cleaned += L")";
+						i = closeUrl + 1;
+						continue;
+					}
+				}
+			}
 			cleaned.push_back(line[i++]);
 		}
 		line.swap(cleaned);
@@ -1675,12 +1588,17 @@ namespace
 			else if (w.matchTag == 2) tag = L"漏读";
 			else if (w.matchTag == 3) tag = L"错读";
 			else if (w.matchTag == 4) tag = L"未录入";
-			wchar_t buf[160] = {};
+			wchar_t num[48] = {};
+			_snwprintf_s(num, _TRUNCATE, L"%.0f", w.accuracy);
+			s += w.word;
+			s += L"(";
+			s += num;
 			if (tag[0])
-				_snwprintf_s(buf, _TRUNCATE, L"%ls(%.0f·%ls) ", w.word.c_str(), w.accuracy, tag);
-			else
-				_snwprintf_s(buf, _TRUNCATE, L"%ls(%.0f) ", w.word.c_str(), w.accuracy);
-			s += buf;
+			{
+				s += L"·";
+				s += tag;
+			}
+			s += L") ";
 		}
 		if (er.words.size() > kMaxDisplayWords) s += L"…";
 		return s;
@@ -2175,9 +2093,14 @@ namespace
 		// 录音线程尚未真正退出时不要阻塞 UI 线程，也不要提前允许下一次录音；保留定时器继续轮询等待。
 		if (!g_recorder.WaitUntilFinished(0))
 		{
-			SetStatus(hwnd, L"录音线程正在收尾，请稍候…");
+			if (!g_recordFinalizeWaiting)
+			{
+				g_recordFinalizeWaiting = true;
+				SetStatus(hwnd, L"录音线程正在收尾，请稍候…");
+			}
 			return;
 		}
+		g_recordFinalizeWaiting = false;
 		KillTimer(hwnd, kRecordPollTimer);
 		g_recordStartTick = 0;
 		g_recordStopTick = 0;
@@ -2279,6 +2202,7 @@ namespace
 			g_recordStartTick = ::GetTickCount64();
 			g_recordStopTick = 0;
 			g_recordHangWarned = false;
+			g_recordFinalizeWaiting = false;
 		}
 		else
 		{
@@ -2286,6 +2210,7 @@ namespace
 			// 轮询定时器会在录音线程真正退出后调用 FinalizeRecording。
 			g_recorder.Stop();
 			g_recordStopTick = ::GetTickCount64();
+			g_recordFinalizeWaiting = false;
 			SetDlgItemTextW(hwnd, IDC_RECORD_BUTTON, L"正在停止…");
 			EnableWindow(GetDlgItem(hwnd, IDC_RECORD_BUTTON), FALSE);
 			SetStatus(hwnd, L"正在停止录音并生成音频…");
@@ -2636,7 +2561,7 @@ namespace
 			// 停止操作等待超时后，线程真正退出时发出的补偿通知：即使 StopSpeaking 没等到，
 			// 也能自动把按钮和 g_speaking 复位，避免界面永久卡在“停止朗读”。
 			if (!g_speaking || static_cast<unsigned>(wp) != g_speechGeneration.load()) return TRUE;
-			WaitAndReleaseHandle(g_speechThread, 2000);
+			WaitAndReleaseHandle(g_speechThread, kThreadRecycleWaitMs);
 			g_speaking = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
 			if (!g_processing && !g_recorder.IsRecording())
@@ -2648,7 +2573,7 @@ namespace
 		case WM_APP_SPEECH_DONE: {
 			// 手动停止后或上一轮线程的延迟通知：generation 不匹配或当前未在朗读则忽略。
 			if (!g_speaking || static_cast<unsigned>(wp) != g_speechGeneration.load()) return TRUE;
-			WaitAndReleaseHandle(g_speechThread, 2000);
+			WaitAndReleaseHandle(g_speechThread, kThreadRecycleWaitMs);
 			g_speaking = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
 			if (!g_processing && !g_recorder.IsRecording())
@@ -2665,7 +2590,7 @@ namespace
 				delete m;
 				return TRUE;
 			}
-			WaitAndReleaseHandle(g_speechThread, 2000);
+			WaitAndReleaseHandle(g_speechThread, kThreadRecycleWaitMs);
 			g_speaking = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
 			SetStatus(hwnd, m ? m->text : L"朗读失败：无法显示详细错误。");
@@ -2675,7 +2600,7 @@ namespace
 		case WM_APP_RECORD_PLAY_DONE:
 			if (!g_playingRecording || static_cast<unsigned>(wp) != g_playGeneration.load()) return TRUE;
 			// 播放自然结束或停止请求恰好与自然结束同时发生：复位按钮和状态。
-			WaitAndReleaseHandle(g_playThread, 3000);
+			WaitAndReleaseHandle(g_playThread, kThreadRecycleWaitMs);
 			g_playingRecording = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
 			SetStatus(hwnd, g_playStopRequested ? L"已停止播放录音。" : L"录音播放完成。");
@@ -2684,7 +2609,7 @@ namespace
 			// StopRecordPlayback 等待超时后线程真正退出时发出的补偿通知：即使状态栏/按钮还停在
 			// “停止播放”，也要自动复位，避免永久卡住或需要再点一次。
 			if (!g_playingRecording || static_cast<unsigned>(wp) != g_playGeneration.load()) return TRUE;
-			WaitAndReleaseHandle(g_playThread, 2000);
+			WaitAndReleaseHandle(g_playThread, kThreadRecycleWaitMs);
 			g_playingRecording = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
 			if (!g_processing && !g_recorder.IsRecording())
@@ -2699,7 +2624,7 @@ namespace
 				delete s;
 				return TRUE;
 			}
-			WaitAndReleaseHandle(g_playThread, 3000);
+			WaitAndReleaseHandle(g_playThread, kThreadRecycleWaitMs);
 			g_playingRecording = false;
 			SetDlgItemTextW(hwnd, IDC_PLAY_RECORD_BUTTON, L"播放录音");
 			if (s)
@@ -2819,7 +2744,7 @@ namespace
 			if (g_recorder.IsRecording() || g_recordStartTick != 0 || g_recordStopTick != 0)
 			{
 				if (g_recorder.IsRecording()) g_recorder.Stop();
-				if (!g_recorder.WaitUntilFinished(5000))
+				if (!g_recorder.WaitUntilFinished(3000))
 				{
 					const int answer = MessageBoxW(hwnd,
 						L"录音线程仍未退出（麦克风驱动可能卡住）。\n是否强制退出 SpeakCraft？强制退出不会保存未完成的录音。",

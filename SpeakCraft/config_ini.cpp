@@ -41,7 +41,7 @@ bool g_usageResetFailed = false;
 // 跨进程/多实例额度计数锁：避免两个 SpeakCraft 实例同时读改写 INI 导致突破每日上限。
 class ScopedQuotaLock {
 public:
- ScopedQuotaLock() {
+ ScopedQuotaLock(DWORD timeoutMs = 2000) {
   // 优先使用全局命名空间，让不同登录会话（如多用户 RDP 会话）共享同一份 INI 时也能互斥；
   // 无权限创建全局对象时回退到当前会话的 Local 锁，至少保证同会话多实例安全。
   m_mutex = ::CreateMutexW(nullptr, FALSE, L"Global\\SpeakCraftQuotaMutex");
@@ -49,7 +49,7 @@ public:
    m_mutex = ::CreateMutexW(nullptr, FALSE, L"Local\\SpeakCraftQuotaMutex");
   }
   if (m_mutex) {
-   const DWORD wait = ::WaitForSingleObject(m_mutex, 5000);
+   const DWORD wait = ::WaitForSingleObject(m_mutex, timeoutMs);
    m_locked = (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED);
   }
  }
@@ -534,10 +534,8 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
   }
  }
  if (moved) {
-  // 只读属性是用户主动设置的，替换成功后恢复原属性，保持“临时清除”的语义。
-  if (clearedReadonlyForReplace && attrs != INVALID_FILE_ATTRIBUTES) {
-   ::SetFileAttributesW(iniPath.c_str(), attrs);
-  }
+  // 先刷新正式 INI 的 profile 缓存并处理跨日用量清零：此时文件仍是可写的新副本，
+  // 随后再恢复用户原来的只读属性，避免 FlushIniCache/用量清零在只读文件上失败。
   FlushIniCache(iniPath);
   // 只有正式文件替换成功后才清除“解密失败”标记，避免保存失败却让界面误以为密钥已恢复。
   if (clearSecretId) g_decryptFailedSecretId = false;
@@ -545,6 +543,10 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
   if (clearLlmKey) g_decryptFailedLlmKey = false;
   // 保存已证明配置目录可写，顺带刷新跨日用量清零状态，避免旧的“可能无写入权限”提示长期残留。
   g_usageResetFailed = !ResetUsageIfNeeded();
+  // 只读属性是用户主动设置的，所有需要写入的收尾完成后再恢复，保持“临时清除”的语义。
+  if (clearedReadonlyForReplace && attrs != INVALID_FILE_ATTRIBUTES) {
+   ::SetFileAttributesW(iniPath.c_str(), attrs);
+  }
   return true;
  }
 
@@ -626,7 +628,8 @@ std::wstring GetUsageText(const Limits& limits) {
  int evalUsed = 0;
  int llmUsed = 0;
  {
-  ScopedQuotaLock lock;
+  // 界面刷新不能因为另一个实例持锁而冻结数秒，短暂等待失败后显示“?”即可。
+  ScopedQuotaLock lock(100);
   if (lock.Locked() && ResetUsageIfNeeded()) {
    evalOk = ReadQuotaCount(L"eval_count", evalUsed);
    llmOk = ReadQuotaCount(L"llm_count", llmUsed);
