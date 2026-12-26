@@ -144,14 +144,21 @@ std::wstring UnprotectSecret(const std::wstring& stored, bool& decryptFailed) {
 
 std::wstring GetIniString(const wchar_t* section, const wchar_t* key, const std::wstring& def) {
  // 动态扩容，避免长 DPAPI 密文或路径被固定 16K 缓冲区静默截断。
- DWORD size = kConfigInitialChars;
+ // 用哨兵默认值区分“键不存在”和“键存在但值为空”：后者返回空串，而不是被误当成缺失回落到默认值。
+ static const wchar_t kMissing[] = L"\x1F__SPEAKCRAFT_INI_MISSING__";
+ const std::wstring iniPath = GetIniPath();
+ DWORD size = (std::max)(kConfigInitialChars, static_cast<DWORD>(std::wcslen(kMissing) + 2));
  for (;;) {
   std::wstring buf(size, L'\0');
-  const DWORD n = ::GetPrivateProfileStringW(section, key, def.c_str(), buf.data(), size, GetIniPath().c_str());
-  if (n == 0) return def;
-  // GetPrivateProfileStringW 在缓冲区不够时可能返回 size-1；等于 size-1 时不能当作完整值，
-  // 必须扩容重试，否则长 DPAPI 密文/路径会被静默截断。
+  const DWORD n = ::GetPrivateProfileStringW(section, key, kMissing, buf.data(), size, iniPath.c_str());
+  if (n == 0) {
+   // 键存在但值为空时 API 返回 0；读取失败也返回 0，按空值处理，避免误回落到默认配置。
+   return L"";
+  }
   if (n < size - 1) {
+   if (n == static_cast<DWORD>(std::wcslen(kMissing)) && std::wcscmp(buf.c_str(), kMissing) == 0) {
+    return def; // 键不存在
+   }
    buf.resize(n);
    return Trim(buf);
   }
@@ -173,32 +180,34 @@ enum class IniIntState {
 IniIntState ReadIniIntValue(const wchar_t* section, const wchar_t* key, int& out) {
  // 用带控制字符的哨兵默认值区分“键不存在”和“键存在但为空值”。
  static const wchar_t kMissing[] = L"\x1F__SPEAKCRAFT_INI_MISSING__";
- wchar_t buf[128] = {};
- const DWORD n = ::GetPrivateProfileStringW(section, key, kMissing, buf, 128, GetIniPath().c_str());
- if (n == 0) return IniIntState::Invalid; // 键存在但为空，或 API 读取失败
- if (n == static_cast<DWORD>(std::wcslen(kMissing)) && std::wcscmp(buf, kMissing) == 0) {
-  return IniIntState::Missing;
+ const std::wstring iniPath = GetIniPath();
+ DWORD size = 128;
+ std::wstring text;
+ for (;;) {
+  std::wstring buf(size, L'\0');
+  const DWORD n = ::GetPrivateProfileStringW(section, key, kMissing, buf.data(), size, iniPath.c_str());
+  if (n == 0) return IniIntState::Invalid; // 键存在但为空，或 API 读取失败
+  if (n < size - 1) {
+   if (n == static_cast<DWORD>(std::wcslen(kMissing)) && std::wcscmp(buf.c_str(), kMissing) == 0) {
+    return IniIntState::Missing;
+   }
+   buf.resize(n);
+   text = Trim(buf);
+   break;
+  }
+  if (size >= kMaxConfigChars) {
+   // 超长数字/内容不再按首字符猜正负饱和，直接判定为损坏值。
+   return IniIntState::Invalid;
+  }
+  size = (std::min)(size * 2, kMaxConfigChars);
  }
- if (n >= 127) {
-  std::wstring tooLong(buf, 127);
-  tooLong = Trim(tooLong);
-  if (tooLong.empty()) return IniIntState::Invalid;
-  out = (!tooLong.empty() && tooLong.front() == L'-') ? INT_MIN : INT_MAX;
-  return IniIntState::Value;
- }
- std::wstring text = Trim(std::wstring(buf, n));
  if (text.empty()) return IniIntState::Invalid;
  errno = 0;
  wchar_t* end = nullptr;
  const long long v = std::wcstoll(text.c_str(), &end, 10);
  if (!end || end == text.c_str() || *end != L'\0') return IniIntState::Invalid;
- if (errno == ERANGE) {
-  out = (!text.empty() && text.front() == L'-') ? INT_MIN : INT_MAX;
-  return IniIntState::Value;
- }
- if (v > INT_MAX) out = INT_MAX;
- else if (v < INT_MIN) out = INT_MIN;
- else out = static_cast<int>(v);
+ if (errno == ERANGE || v > INT_MAX || v < INT_MIN) return IniIntState::Invalid;
+ out = static_cast<int>(v);
  return IniIntState::Value;
 }
 
@@ -223,20 +232,28 @@ void FlushIniCache(const std::wstring& path) {
  ::WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
 }
 
-bool SetIniString(const wchar_t* section, const wchar_t* key, const std::wstring& value) {
- const std::wstring path = GetIniPath();
+bool SetIniStringToPath(const std::wstring& path, const wchar_t* section, const wchar_t* key,
+ const std::wstring& value, bool flush) {
  if (::WritePrivateProfileStringW(section, key, Trim(value).c_str(), path.c_str()) == FALSE) return false;
- FlushIniCache(path);
+ if (flush) FlushIniCache(path);
  return true;
 }
 
-bool SetIniInt(const wchar_t* section, const wchar_t* key, int value) {
+bool SetIniIntToPath(const std::wstring& path, const wchar_t* section, const wchar_t* key,
+ int value, bool flush) {
  wchar_t buf[32] = {};
  _snwprintf_s(buf, _TRUNCATE, L"%d", value);
- const std::wstring path = GetIniPath();
  if (::WritePrivateProfileStringW(section, key, buf, path.c_str()) == FALSE) return false;
- FlushIniCache(path);
+ if (flush) FlushIniCache(path);
  return true;
+}
+
+bool SetIniString(const wchar_t* section, const wchar_t* key, const std::wstring& value) {
+ return SetIniStringToPath(GetIniPath(), section, key, value, true);
+}
+
+bool SetIniInt(const wchar_t* section, const wchar_t* key, int value) {
+ return SetIniIntToPath(GetIniPath(), section, key, value, true);
 }
 
 std::wstring TodayString() {
@@ -337,6 +354,9 @@ void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits) {
  limits.dailyLlmLimit = GetIniInt(L"limits", L"daily_llm_limit", 50);
  if (limits.dailyEvalLimit <= 0) limits.dailyEvalLimit = 200;
  if (limits.dailyLlmLimit <= 0) limits.dailyLlmLimit = 50;
+ // 与设置界面上限保持一致，避免手工写入超大值后保存时被界面规则改回。
+ if (limits.dailyEvalLimit > 10000) limits.dailyEvalLimit = 10000;
+ if (limits.dailyLlmLimit > 10000) limits.dailyLlmLimit = 10000;
 
  g_usageResetFailed = !locked || !ResetUsageIfNeeded();
 }
@@ -358,36 +378,93 @@ bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limi
  ScopedQuotaLock lock;
  if (!lock.Locked()) return false;
 
- bool ok = true;
- auto apply = [&ok](bool result) -> bool {
-  if (!result) ok = false;
-  return result;
+ // 先在同目录临时副本上逐项写入，全部成功后再原子替换正式 INI，避免中途失败留下新旧混合配置。
+ // 临时文件名每次唯一，避免 Profile API 按路径缓存了上一次已替换/删除的临时文件而写入失败。
+ const std::wstring iniPath = GetIniPath();
+ static LONG s_tempSeq = 0;
+ const LONG seq = ::InterlockedIncrement(&s_tempSeq);
+ const std::wstring tempPath = iniPath + L".tmp." +
+  std::to_wstring(::GetCurrentProcessId()) + L"." +
+  std::to_wstring(::GetTickCount64()) + L"." + std::to_wstring(seq);
+ FlushIniCache(iniPath);
+ const DWORD attrs = ::GetFileAttributesW(iniPath.c_str());
+ const bool existed = attrs != INVALID_FILE_ATTRIBUTES;
+ if (existed) {
+  ::DeleteFileW(tempPath.c_str());
+  if (!::CopyFileW(iniPath.c_str(), tempPath.c_str(), FALSE)) return false;
+ } else {
+  ::DeleteFileW(tempPath.c_str());
+ }
+
+ auto writeAllTo = [&](const std::wstring& targetPath, bool flush,
+  bool& clearSecretId, bool& clearSecretKey, bool& clearLlmKey) -> bool {
+  bool ok = true;
+  clearSecretId = false;
+  clearSecretKey = false;
+  clearLlmKey = false;
+  auto writeString = [&ok, &targetPath, flush](const wchar_t* section, const wchar_t* key, const std::wstring& value) {
+   const bool r = SetIniStringToPath(targetPath, section, key, value, flush);
+   if (!r) ok = false;
+   return r;
+  };
+  auto writeInt = [&ok, &targetPath, flush](const wchar_t* section, const wchar_t* key, int value) {
+   const bool r = SetIniIntToPath(targetPath, section, key, value, flush);
+   if (!r) ok = false;
+   return r;
+  };
+  auto writeSecret = [&writeString](const wchar_t* section, const wchar_t* key,
+   const std::wstring& stored, bool skip, bool& clearFlag) {
+   if (skip) return; // 解密失败且用户留空：保留旧密文，本次不算写失败
+   if (writeString(section, key, stored)) clearFlag = true;
+  };
+
+  writeString(L"eval", L"provider", eval.provider);
+  writeSecret(L"eval", L"secret_id", storedSecretId, skipSecretId, clearSecretId);
+  writeSecret(L"eval", L"secret_key", storedSecretKey, skipSecretKey, clearSecretKey);
+  writeString(L"eval", L"endpoint", eval.endpoint);
+  writeString(L"eval", L"app_id", eval.appId);
+  writeString(L"eval", L"version", eval.version);
+  writeString(L"eval", L"region", eval.region);
+  writeInt(L"eval", L"timeout_ms", eval.timeoutMs);
+
+  writeSecret(L"llm", L"api_key", storedLlmKey, skipLlmKey, clearLlmKey);
+  writeString(L"llm", L"endpoint", llm.endpoint);
+  writeString(L"llm", L"model", llm.model);
+  writeString(L"llm", L"model_type", llm.modelType);
+  writeInt(L"llm", L"timeout_ms", llm.timeoutMs);
+  writeInt(L"llm", L"enable_feedback", llm.feedbackEnabled ? 1 : 0);
+
+  writeInt(L"limits", L"daily_eval_limit", limits.dailyEvalLimit);
+  writeInt(L"limits", L"daily_llm_limit", limits.dailyLlmLimit);
+  return ok;
  };
- auto writeSecret = [&apply, &ok](const wchar_t* section, const wchar_t* key,
-  const std::wstring& stored, bool skip, bool& decryptFailedFlag) {
-  if (skip) return; // 解密失败且用户留空：保留旧密文，本次不算写失败
-  if (apply(SetIniString(section, key, stored))) decryptFailedFlag = false;
- };
 
- apply(SetIniString(L"eval", L"provider", eval.provider));
- writeSecret(L"eval", L"secret_id", storedSecretId, skipSecretId, g_decryptFailedSecretId);
- writeSecret(L"eval", L"secret_key", storedSecretKey, skipSecretKey, g_decryptFailedSecretKey);
- apply(SetIniString(L"eval", L"endpoint", eval.endpoint));
- apply(SetIniString(L"eval", L"app_id", eval.appId));
- apply(SetIniString(L"eval", L"version", eval.version));
- apply(SetIniString(L"eval", L"region", eval.region));
- apply(SetIniInt(L"eval", L"timeout_ms", eval.timeoutMs));
+ bool clearSecretId = false;
+ bool clearSecretKey = false;
+ bool clearLlmKey = false;
+ const bool tempWritten = writeAllTo(tempPath, false, clearSecretId, clearSecretKey, clearLlmKey);
+ bool moved = false;
+ if (tempWritten) {
+  FlushIniCache(tempPath);
+  moved = ::MoveFileExW(tempPath.c_str(), iniPath.c_str(),
+   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+ }
+ if (moved) {
+  FlushIniCache(iniPath);
+  // 只有正式文件替换成功后才清除“解密失败”标记，避免保存失败却让界面误以为密钥已恢复。
+  if (clearSecretId) g_decryptFailedSecretId = false;
+  if (clearSecretKey) g_decryptFailedSecretKey = false;
+  if (clearLlmKey) g_decryptFailedLlmKey = false;
+  return true;
+ }
 
- writeSecret(L"llm", L"api_key", storedLlmKey, skipLlmKey, g_decryptFailedLlmKey);
- apply(SetIniString(L"llm", L"endpoint", llm.endpoint));
- apply(SetIniString(L"llm", L"model", llm.model));
- apply(SetIniString(L"llm", L"model_type", llm.modelType));
- apply(SetIniInt(L"llm", L"timeout_ms", llm.timeoutMs));
- apply(SetIniInt(L"llm", L"enable_feedback", llm.feedbackEnabled ? 1 : 0));
-
- apply(SetIniInt(L"limits", L"daily_eval_limit", limits.dailyEvalLimit));
- apply(SetIniInt(L"limits", L"daily_llm_limit", limits.dailyLlmLimit));
- return ok;
+ ::DeleteFileW(tempPath.c_str());
+ // 原子替换可能因正式 INI 正被其它程序打开（未共享删除）而失败；此时回退为直接写入，保持兼容性。
+ if (!writeAllTo(iniPath, true, clearSecretId, clearSecretKey, clearLlmKey)) return false;
+ if (clearSecretId) g_decryptFailedSecretId = false;
+ if (clearSecretKey) g_decryptFailedSecretKey = false;
+ if (clearLlmKey) g_decryptFailedLlmKey = false;
+ return true;
 }
 
 QuotaStatus TryConsumeEval(int dailyLimit) {

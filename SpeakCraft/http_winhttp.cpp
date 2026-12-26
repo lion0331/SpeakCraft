@@ -41,8 +41,22 @@ std::wstring RedactUrlForDisplay(const std::wstring& url) {
  const size_t hostStart = (schemePos == std::wstring::npos) ? 0 : schemePos + 3;
  const size_t hostEnd = url.find_first_of(L"/?#", hostStart);
  const size_t atPos = url.rfind(L'@', hostEnd == std::wstring::npos ? std::wstring::npos : hostEnd - 1);
- if (atPos == std::wstring::npos || atPos < hostStart) return url;
- return url.substr(0, hostStart) + L"***" + url.substr(atPos);
+ std::wstring out = url;
+ if (atPos != std::wstring::npos && atPos >= hostStart) {
+  out = out.substr(0, hostStart) + L"***" + out.substr(atPos);
+ }
+ // query 可能携带 key/signature 等敏感参数；错误提示/状态栏只保留路径，不展示 query 值。
+ size_t queryPos = out.find(L'?', hostStart);
+ if (queryPos != std::wstring::npos) {
+  out.erase(queryPos);
+  out += L"?***";
+ }
+ size_t hashPos = out.find(L'#', hostStart);
+ if (hashPos != std::wstring::npos) {
+  out.erase(hashPos);
+  out += L"#***";
+ }
+ return out;
 }
 
 bool ParseUrl(const std::wstring& url, UrlParts& parts) {
@@ -69,7 +83,7 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
   parts.path = clean.substr(hostEnd);
 
  auto parsePort = [](const std::wstring& text, INTERNET_PORT& port) -> bool {
-  if (text.empty()) return true; // 使用预置的默认端口
+  if (text.empty()) return false; // 冒号存在但缺少端口（如 host:/path、[::1]:/path）是非法 URL
   wchar_t* end = nullptr;
   errno = 0;
   const unsigned long value = std::wcstoul(text.c_str(), &end, 10);
@@ -111,6 +125,27 @@ bool IsPreSendFailure(DWORD err) {
     err == ERROR_WINHTTP_NAME_NOT_RESOLVED ||
     err == ERROR_WINHTTP_SECURE_FAILURE ||
     err == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED;
+}
+
+bool IsDefinite4xxNoBilling(DWORD status) {
+ // 只有明确的客户端/鉴权/请求格式拒绝才可确定服务端未进入计费流程；
+ // 408/409/425/429 以及未知 4xx 可能是代理/网关或服务端已受理后返回，按保守策略仍视为可能已计费。
+ switch (status) {
+ case 400: // Bad Request
+ case 401: // Unauthorized
+ case 403: // Forbidden
+ case 404: // Not Found
+ case 405: // Method Not Allowed
+ case 406: // Not Acceptable
+ case 411: // Length Required
+ case 413: // Payload Too Large
+ case 414: // URI Too Long
+ case 415: // Unsupported Media Type
+ case 422: // Unprocessable Entity
+  return true;
+ default:
+  return false;
+ }
 }
 
 bool IsRetryableFailure(DWORD err) {
@@ -203,6 +238,12 @@ HttpResponse HttpPost(const std::wstring& url,
  // 请求/接收超时严格按调用方传入的配置执行；解析、连接、发送也使用同一超时。
  ::WinHttpSetTimeouts(hRequest, effectiveTimeout, effectiveTimeout, effectiveTimeout, receiveTimeout);
 
+ // 禁止自动跟随重定向：请求携带 Authorization Bearer，POST 重定向还可能变成 GET 或泄露密钥。
+ {
+  DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+  ::WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+ }
+
  // 启用 WinHTTP 自动解压（Win8.1+），防止代理/服务端返回 gzip/deflate 响应时把压缩数据交给 JSON 解析。
  {
  DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
@@ -265,8 +306,8 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
  result.status = status;
- // 4xx 表示服务端明确拒绝了请求（参数/鉴权/限流），通常不计费；5xx/超时/断开仍按可能计费处理。
- if (status >= 400 && status < 500) result.requestMayHaveBeenBilled = false;
+ // 仅对明确未进入计费流程的 4xx 拒绝退还额度；5xx/超时/断开/限流等仍按可能计费处理。
+ if (IsDefinite4xxNoBilling(status)) result.requestMayHaveBeenBilled = false;
 
  // 响应体有上限，防止异常服务端返回超大内容耗尽内存。
  DWORD contentLength = 0;

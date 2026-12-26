@@ -103,33 +103,31 @@ bool ParseLessonFile(const std::string& text, std::vector<Lesson>& out) {
 
 bool BookManager::LoadFromDirectory(const std::wstring& dir) {
     m_lessons.clear();
-
-    std::wstring pattern = dir;
-    if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
-    pattern += L"*.json";
-
-    WIN32_FIND_DATAW fd = {};
-    HANDLE hFind = ::FindFirstFileW(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return false;
-    struct FindHandleGuard {
-        HANDLE handle = INVALID_HANDLE_VALUE;
-        ~FindHandleGuard() {
-            if (handle != INVALID_HANDLE_VALUE) ::FindClose(handle);
-        }
-    } findGuard{ hFind };
-
-    std::vector<std::wstring> files;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            std::wstring path = dir;
-            if (!path.empty() && path.back() != L'\\') path += L'\\';
-            path += fd.cFileName;
-            files.push_back(path);
-        }
-    } while (::FindNextFileW(hFind, &fd));
-
-    // 排序/去重也可能在极端 OOM 下抛异常；返回 false 交由上层显示加载失败，而不是穿透窗口回调。
     try {
+        std::wstring pattern = dir;
+        if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
+        pattern += L"*.json";
+
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hFind = ::FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE) return false;
+        struct FindHandleGuard {
+            HANDLE handle = INVALID_HANDLE_VALUE;
+            ~FindHandleGuard() {
+                if (handle != INVALID_HANDLE_VALUE) ::FindClose(handle);
+            }
+        } findGuard{ hFind };
+
+        std::vector<std::wstring> files;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                std::wstring path = dir;
+                if (!path.empty() && path.back() != L'\\') path += L'\\';
+                path += fd.cFileName;
+                files.push_back(path);
+            }
+        } while (::FindNextFileW(hFind, &fd));
+
         // 按文件名排序，保证多个文件出现重复 book/lesson 时保留哪一份是确定的。
         std::sort(files.begin(), files.end());
         for (const auto& file : files) {
@@ -160,10 +158,10 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
                 return a.book == b.book && a.lesson == b.lesson;
             }), m_lessons.end());
     } catch (...) {
-        m_lessons.clear();
+        // 枚举/分配/排序任一阶段异常都不能逃出启动路径。
+        try { m_lessons.clear(); } catch (...) {}
         return false;
     }
-
     return !m_lessons.empty();
 }
 

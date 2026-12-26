@@ -265,7 +265,19 @@ namespace
   };
 
   size_t scheme = ep.find(L"://");
-  if (scheme != std::wstring::npos) ep = ep.substr(scheme + 3);
+  if (scheme != std::wstring::npos)
+  {
+   // 只接受开头处的 https:// 或 wss://；host/path://evil、http://、ws:// 等都不允许，
+   // 因为实际连接固定使用 TLS（WINHTTP_FLAG_SECURE），校验的主机必须与连接语义一致。
+   if (scheme == 0) return fail();
+   std::wstring schemeName = ep.substr(0, scheme);
+   for (auto& ch : schemeName)
+   {
+    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+   }
+   if (schemeName != L"https" && schemeName != L"wss") return fail();
+   ep = ep.substr(scheme + 3);
+  }
 
   size_t slash = ep.find_first_of(L"/?#");
   if (slash != std::wstring::npos) ep = ep.substr(0, slash);
@@ -441,6 +453,20 @@ namespace
     r.words.push_back(std::move(ew));
    }
   }
+ }
+
+ // 空对象 {} 或只有无关字段的 result 不能当成 0 分成功结果。
+ bool HasScoringFields(const nlohmann::json& obj)
+ {
+  if (!obj.is_object()) return false;
+  static const char* const kFields[] = {
+   "PronAccuracy", "PronFluency", "PronCompletion", "SuggestedScore", "Words"
+  };
+  for (const char* key : kFields)
+  {
+   if (obj.contains(key)) return true;
+  }
+  return false;
  }
 
  bool ExtractJsonObject(std::string& buffer, std::string& object)
@@ -755,10 +781,12 @@ namespace
    if (!j.is_object()) return;
 
    const int finalFlag = ReadIntField(j, "final", 0);
+   const bool hasExplicitCode = j.contains("code") && !j["code"].is_null();
+   const bool hasMessageText = j.contains("message") && j["message"].is_string();
 
    // 官方消息通常带 code，但兼容帧可能省略 code 或把数字写成字符串；
    // 只有明确存在且非 0 的 code 才表示错误。
-   if (j.contains("code") && !j["code"].is_null())
+   if (hasExplicitCode)
    {
     int code = ReadIntField(j, "code", -2);
     if (code == -2)
@@ -779,13 +807,11 @@ namespace
     }
    }
 
-   state.okSeen = true;
-
    bool parsedResultThisFrame = false;
    bool frameResultError = false;
    if (j.contains("result") && !j["result"].is_null())
    {
-    if (j["result"].is_object())
+    if (j["result"].is_object() && HasScoringFields(j["result"]))
     {
      state.lastResult = j["result"];
      // 轻量 JSON 库不提供序列化，因此保留整条消息作为原始返回。
@@ -794,6 +820,19 @@ namespace
      state.resultParseError = false;
      state.error.clear();
      parsedResultThisFrame = true;
+    }
+    else if (j["result"].is_object())
+    {
+     // result={} 或没有任何评分字段的对象不是有效评测结果，不能当成成功 0 分。
+     state.resultParseError = true;
+     state.error = L"评测结果为空或缺少有效评分字段";
+     frameResultError = true;
+     if (finalFlag == 1)
+     {
+      state.hasResult = false;
+      state.lastResult = nlohmann::json();
+      state.lastResultRaw.clear();
+     }
     }
     else if (j["result"].is_string())
     {
@@ -829,7 +868,7 @@ namespace
         parsed = false;
        }
       }
-      if (!parsed || !parsedResult.is_object())
+      if (!parsed || !parsedResult.is_object() || !HasScoringFields(parsedResult))
       {
        // 不立即判死：可能只是某个中间帧异常，后续还有合法最终结果。
        // 但若当前就是 final=1 的最终帧，不能把此前中间帧的旧结果当成最终成功结果返回。
@@ -881,6 +920,13 @@ namespace
      state.resultParseError = true;
      if (!frameResultError) state.error = L"评测最终帧未返回有效评测结果";
     }
+   }
+
+   // 只有明确 code、明确 message 文本、或实际评测结果字段才算服务端有效响应；
+   // 无关 JSON 对象（例如 {"foo":1}）不能用来提前结束握手并开始发送音频。
+   if (hasExplicitCode || hasMessageText || parsedResultThisFrame || finalFlag == 1)
+   {
+    state.okSeen = true;
    }
   }
   catch (...)
@@ -968,6 +1014,23 @@ namespace
   WinHttpHandleGuard webSocketGuard{&hWebSocket, true};
   SoeReceiveState rx; // 提前声明，避免 goto cleanup 跳过带非平凡构造的局部对象
   std::string pendingText; // 握手阶段已收到但尚未拼成完整 JSON 的后续文本
+  const ULONGLONG totalDeadline = ::GetTickCount64() +
+   static_cast<ULONGLONG>(timeoutMs > 0 ? timeoutMs : 60000);
+  auto remainingRecvTimeoutMs = [&]() -> DWORD {
+   const ULONGLONG now = ::GetTickCount64();
+   if (now >= totalDeadline) return 0;
+   const ULONGLONG rem = totalDeadline - now;
+   const DWORD capped = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : static_cast<DWORD>(rem);
+   return capped == 0 ? 1u : capped;
+  };
+  auto applyRemainingTimeout = [&]() -> bool {
+   const DWORD rem = remainingRecvTimeoutMs();
+   if (rem == 0) return false;
+   // 每次接收前按总截止时间收紧超时，避免慢分片/中间帧把总耗时拖到超出配置值。
+   ::WinHttpSetTimeouts(hSession, rem, rem, rem, rem);
+   ::WinHttpSetTimeouts(hRequest, rem, rem, rem, rem);
+   return true;
+  };
 
   hSession = ::WinHttpOpen(L"SpeakCraft/1.0",
                            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -1015,6 +1078,12 @@ namespace
   }
 
   ::WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+
+  // WebSocket 握手不应自动跟随重定向。
+  {
+   DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+   ::WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+  }
 
   // 必须先把请求标记为 WebSocket 升级，再发送请求。
   if (!::WinHttpSetOption(hRequest, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0))
@@ -1078,6 +1147,11 @@ namespace
    std::string handshakeText;
    while (!hs.failed && !hs.okSeen && !hs.hasResult && !hs.finalSeen)
    {
+    if (::GetTickCount64() >= totalDeadline || !applyRemainingTimeout())
+    {
+     res.error = L"评测握手超时，未在设定总时长内收到服务端确认";
+     goto cleanup;
+    }
     BYTE buf[8192] = {};
     DWORD bytesRead = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
@@ -1180,6 +1254,11 @@ namespace
    for (;;)
    {
     if (rx.finalSeen) break;
+    if (::GetTickCount64() >= totalDeadline || !applyRemainingTimeout())
+    {
+     res.error = L"接收评测结果超时（超过设定的总超时时间）";
+     goto cleanup;
+    }
     BYTE buf[65536] = {};
     DWORD bytesRead = 0;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
@@ -1242,9 +1321,9 @@ namespace
     goto cleanup;
    }
 
-   if (!rx.lastResult.is_object())
+   if (!rx.lastResult.is_object() || !HasScoringFields(rx.lastResult))
    {
-    res.error = L"评测结果格式异常";
+    res.error = L"评测结果为空或缺少有效评分字段";
     goto cleanup;
    }
 
@@ -1355,10 +1434,16 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  std::wstring hostW = WsHostFromEndpoint(cfg.endpoint, &evalPort, &endpointValid);
  if (!endpointValid)
  {
-  res.error = L"评测接口地址格式错误，应填写主机名或主机名:端口（端口 1~65535），且不能包含账号信息。";
+  res.error = L"评测接口地址格式错误，应填写主机名、主机名:端口或 https://主机名[:端口]（端口 1~65535），且不能包含账号信息或非 https:// 协议。";
   return res;
  }
  std::string host = WideToUtf8(hostW);
+ // 默认 443 端口时签名 host 不含端口；自定义非 443 端口按标准 HTTP Host 头带上 :port，
+ // 避免服务端按 Host 头（含端口）验签时与不含端口的签名原文不一致。
+ if (evalPort != INTERNET_DEFAULT_HTTPS_PORT)
+ {
+  host += ":" + std::to_string(evalPort);
+ }
  const std::string path = "/soe/api";
 
  // 生成签名时不对参数做 URL 编码；实际请求时才对 key/value 做 URL 编码。

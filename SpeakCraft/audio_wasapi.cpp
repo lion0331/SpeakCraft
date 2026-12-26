@@ -2,6 +2,7 @@
 
 #include <audioclient.h>
 #include <mmdeviceapi.h>
+#include <process.h>
 
 #include <cstring>
 #include <utility>
@@ -97,7 +98,7 @@ bool WasapiRecorder::Start(int maxSeconds) {
     ::ResetEvent(m_stopEvent);
 
     ::InterlockedExchange(&m_recording, 1);
-    m_thread = ::CreateThread(nullptr, 0, ThreadProc, this, 0, nullptr);
+    m_thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, ThreadProc, this, 0, nullptr));
     if (!m_thread) {
         ::InterlockedExchange(&m_recording, 0);
         SetError(L"创建录音线程失败");
@@ -140,7 +141,7 @@ void WasapiRecorder::SetError(const std::wstring& error) {
     m_error = error;
 }
 
-DWORD WINAPI WasapiRecorder::ThreadProc(LPVOID param) {
+unsigned __stdcall WasapiRecorder::ThreadProc(LPVOID param) {
     auto* self = static_cast<WasapiRecorder*>(param);
     try {
         self->Run();

@@ -32,7 +32,7 @@ public:
     std::wstring LastError() const;
 
 private:
-    static DWORD WINAPI ThreadProc(LPVOID param);
+    static unsigned __stdcall ThreadProc(LPVOID param);
     void Run();
     void BuildWav(const std::vector<uint8_t>& pcm);
     void SetError(const std::wstring& error);

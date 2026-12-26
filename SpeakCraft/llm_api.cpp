@@ -121,6 +121,16 @@ bool ContainsModelToken(const std::wstring& lowerModel, const std::wstring& toke
  return false;
 }
 
+std::wstring CapHistoryText(const std::wstring& s) {
+ constexpr size_t kMaxHistoryChars = 8000;
+ if (s.size() <= kMaxHistoryChars) return s;
+ size_t cut = kMaxHistoryChars;
+ if (cut > 0 && s[cut - 1] >= 0xD800 && s[cut - 1] <= 0xDBFF) --cut;
+ std::wstring out = s.substr(0, cut);
+ out += L"…";
+ return out;
+}
+
 std::wstring ExtractContent(const nlohmann::json& root) {
  const nlohmann::json& choices = root["choices"];
  if (!choices.is_array() || choices.size() == 0) return L"";
@@ -193,6 +203,8 @@ bool ParseCompletionResponse(const HttpResponse& http, const std::wstring& label
   return false;
  }
  result.content = ExtractContent(root);
+ // 纯空白回复不算有效内容，避免界面空白却成功扣掉额度。
+ if (result.content.find_first_not_of(L" \t\r\n\f\v\u3000") == std::wstring::npos) result.content.clear();
  result.success = !result.content.empty();
  if (!result.success) result.error = label + L"返回内容为空";
  return result.success;
@@ -300,10 +312,14 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
 
  // 带上历史轮次：每轮用一条占位 user 消息（原始录音未落文本）+ 助手回复，
  // 让模型能看到自己之前的点评，从而继续上下文。
+ // 防御性限制历史轮数和单条长度，避免超大回复把下一轮请求体/上下文无限放大。
+ constexpr size_t kMaxHistoryTurns = 4;
  std::string messages;
- for (const auto& h : history) {
- if (h.empty()) continue;
- const std::string hU8 = nlohmann::wide_to_utf8(h);
+ const size_t historyStart = history.size() > kMaxHistoryTurns ? history.size() - kMaxHistoryTurns : 0;
+ for (size_t i = historyStart; i < history.size(); ++i) {
+ const std::wstring& h = history[i];
+ if (h.find_first_not_of(L" \t\r\n\f\v\u3000") == std::wstring::npos) continue;
+ const std::string hU8 = nlohmann::wide_to_utf8(CapHistoryText(h));
  messages += "{\"role\":\"user\",\"content\":\"[上一轮用户口语练习]\"},";
  messages += "{\"role\":\"assistant\",\"content\":\"" + nlohmann::json::escape(hU8) + "\"},";
  }

@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <process.h>
 #include <sapi.h>
 #include <mmsystem.h>
 
@@ -68,6 +69,7 @@ namespace
 	bool g_speaking = false;
 	bool g_playingRecording = false;
 	bool g_playStopRequested = false;
+	std::atomic<unsigned> g_playGeneration{ 0 }; // 每次录音播放递增，用于丢弃上一轮线程的陈旧消息
 	std::vector<uint8_t> g_lastRecording;
 	HANDLE g_playThread = nullptr;
 	HANDLE g_playStopEvent = nullptr;
@@ -108,7 +110,7 @@ namespace
 	bool ParseWavData(const std::vector<uint8_t>& wav, WavInfo& info);
 	bool SynthesizeSpeechToWav(const std::wstring& text, std::vector<uint8_t>& wav, std::wstring& error);
 	void AmplifySpeechWav(std::vector<uint8_t>& wav, const WavInfo& info);
-	DWORD WINAPI SpeechPlayThread(LPVOID lp);
+	unsigned __stdcall SpeechPlayThread(LPVOID lp);
 
 	// ---- 结果结构（后台线程 -> UI 线程） --------------------------------------
 
@@ -160,6 +162,7 @@ namespace
 		HWND hwnd = nullptr;
 		std::vector<uint8_t> wav;
 		HANDLE stopEvent = nullptr;
+		unsigned generation = 0;
 	};
 
 	// ---- 窗口缩放布局 ---------------------------------------------------------
@@ -181,14 +184,28 @@ namespace
 	HFONT g_scaledFont = nullptr;
 	int g_scaledFontHeight = 0;
 
+	struct LayoutEnumCtx
+	{
+		std::vector<ControlLayout>* layout = nullptr;
+		bool failed = false;
+	};
+
 	BOOL CALLBACK CaptureLayoutEnumProc(HWND child, LPARAM lParam)
 	{
-		auto* layout = reinterpret_cast<std::vector<ControlLayout>*>(lParam);
-		RECT rc{};
-		if (!::GetWindowRect(child, &rc)) return TRUE;
-		HWND parent = ::GetParent(child);
-		if (parent) ::MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&rc), 2);
-		layout->push_back({child, rc});
+		auto* ctx = reinterpret_cast<LayoutEnumCtx*>(lParam);
+		try
+		{
+			RECT rc{};
+			if (!::GetWindowRect(child, &rc)) return TRUE;
+			HWND parent = ::GetParent(child);
+			if (parent) ::MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&rc), 2);
+			ctx->layout->push_back({child, rc});
+		}
+		catch (...)
+		{
+			ctx->failed = true;
+			return FALSE;
+		}
 		return TRUE;
 	}
 
@@ -226,7 +243,13 @@ namespace
 		if (g_mainClientInit.right <= 0 || g_mainClientInit.bottom <= 0) return;
 
 		std::vector<ControlLayout> layout;
-		::EnumChildWindows(hwnd, CaptureLayoutEnumProc, reinterpret_cast<LPARAM>(&layout));
+		LayoutEnumCtx ctx{ &layout, false };
+		::EnumChildWindows(hwnd, CaptureLayoutEnumProc, reinterpret_cast<LPARAM>(&ctx));
+		if (ctx.failed)
+		{
+			g_mainLayoutReady = false;
+			return;
+		}
 
 		g_mainLayoutReady = !layout.empty();
 		if (!g_mainLayoutReady) return;
@@ -396,6 +419,14 @@ namespace
 			return;
 		}
 
+		// 朗读线程已经退出但 DONE 消息尚未处理时，g_speaking 仍为 true；
+		// 此时不要把用户的点击误当成“停止”，直接收尾并按点击开始新一轮朗读。
+		if (g_speaking && g_speechThread && ::WaitForSingleObject(g_speechThread, 0) == WAIT_OBJECT_0)
+		{
+			WaitAndReleaseHandle(g_speechThread, 0);
+			g_speaking = false;
+			if (hwnd) SetDlgItemTextW(hwnd, IDC_PLAY_BUTTON, L"朗读示范");
+		}
 		if (g_speaking)
 		{
 			if (!StopSpeaking(hwnd, true))
@@ -450,7 +481,7 @@ namespace
 			if (hwnd) SetStatus(hwnd, L"准备朗读时内存不足，请重试。");
 			return;
 		}
-		g_speechThread = ::CreateThread(nullptr, 0, SpeechPlayThread, p, 0, nullptr);
+		g_speechThread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, SpeechPlayThread, p, 0, nullptr));
 		if (!g_speechThread)
 		{
 			delete p;
@@ -471,6 +502,7 @@ namespace
 	{
 		if (!g_playingRecording && !g_playThread) return true;
 
+		++g_playGeneration; // 使停止前线程可能投递的旧 DONE/ERROR 消息失效
 		g_playStopRequested = true;
 		if (g_playStopEvent) ::SetEvent(g_playStopEvent);
 
@@ -509,10 +541,17 @@ namespace
 		size_t pos = 12;
 		while (pos + 8 <= wav.size())
 		{
-			uint32_t chunkSize = rd32(pos + 4);
+			const uint32_t declaredChunkSize = rd32(pos + 4);
+			const bool isDataChunk = std::memcmp(wav.data() + pos, "data", 4) == 0;
 			const size_t payload = pos + 8;
 			const size_t avail = wav.size() - payload;
-			if (chunkSize > avail) chunkSize = static_cast<uint32_t>(avail); // 容忍尾部截断
+			uint32_t chunkSize = declaredChunkSize;
+			if (chunkSize > avail)
+			{
+				// data 块被截断时不能静默当成完整音频播放/评测；其它块仍可容忍尾部截断。
+				if (isDataChunk) return false;
+				chunkSize = static_cast<uint32_t>(avail);
+			}
 
 			if (std::memcmp(wav.data() + pos, "fmt ", 4) == 0 && chunkSize >= 16)
 			{
@@ -527,7 +566,7 @@ namespace
 				info.wf = wf;
 				hasFmt = true;
 			}
-			else if (std::memcmp(wav.data() + pos, "data", 4) == 0)
+			else if (isDataChunk)
 			{
 				info.dataOffset = payload;
 				info.dataSize = chunkSize;
@@ -815,7 +854,7 @@ namespace
 		}
 	};
 
-	DWORD WINAPI SpeechPlayThread(LPVOID lp)
+	unsigned __stdcall SpeechPlayThread(LPVOID lp)
 	{
 		auto* p = static_cast<SpeechPlayParams*>(lp);
 		HWND hwnd = p->hwnd;
@@ -967,19 +1006,20 @@ namespace
 		return 0;
 	}
 
-	DWORD WINAPI RecordingPlayThread(LPVOID lp)
+	unsigned __stdcall RecordingPlayThread(LPVOID lp)
 	{
 		auto* p = static_cast<RecordingPlayParams*>(lp);
 		HWND hwnd = p->hwnd;
 		std::vector<uint8_t> wav = std::move(p->wav);
 		HANDLE stopEvent = p->stopEvent;
+		const unsigned generation = p->generation;
 		delete p;
 
-		auto postError = [hwnd](const wchar_t* msg) {
+		auto postError = [hwnd, generation](const wchar_t* msg) {
 			try
 			{
 				auto* s = new std::wstring(msg);
-				if (!::PostMessageW(hwnd, WM_APP_RECORD_PLAY_ERROR, 0, reinterpret_cast<LPARAM>(s)))
+				if (!::PostMessageW(hwnd, WM_APP_RECORD_PLAY_ERROR, static_cast<WPARAM>(generation), reinterpret_cast<LPARAM>(s)))
 					delete s;
 			}
 			catch (...)
@@ -1061,7 +1101,7 @@ namespace
 
 			if (!stopped)
 			{
-				::PostMessageW(hwnd, WM_APP_RECORD_PLAY_DONE, 0, 0);
+				::PostMessageW(hwnd, WM_APP_RECORD_PLAY_DONE, static_cast<WPARAM>(generation), 0);
 			}
 		}
 		catch (...)
@@ -1125,6 +1165,7 @@ namespace
 			p->hwnd = hwnd;
 			p->wav = g_lastRecording; // 拷贝，避免播放期间被修改。
 			p->stopEvent = g_playStopEvent;
+			p->generation = ++g_playGeneration;
 		}
 		catch (...)
 		{
@@ -1132,7 +1173,7 @@ namespace
 			SetStatus(hwnd, L"准备播放录音时内存不足，请稍后重试。");
 			return;
 		}
-		g_playThread = ::CreateThread(nullptr, 0, RecordingPlayThread, p, 0, nullptr);
+		g_playThread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, RecordingPlayThread, p, 0, nullptr));
 		if (!g_playThread)
 		{
 			delete p;
@@ -1270,22 +1311,32 @@ namespace
 
 	// ---- 点评文本美化 ---------------------------------------------------------
 
-	std::wstring ReplaceAll(std::wstring s, const std::wstring& from, const std::wstring& to)
+	void StripInlineMarkdownSymbols(std::wstring& line)
 	{
-		if (from.empty()) return s;
-		size_t pos = 0;
-		while ((pos = s.find(from, pos)) != std::wstring::npos)
+		std::wstring cleaned;
+		cleaned.reserve(line.size());
+		for (size_t i = 0; i < line.size();)
 		{
-			s.replace(pos, from.size(), to);
-			pos += to.size();
+			if (line[i] == L'`')
+			{
+				++i;
+				continue;
+			}
+			if (line[i] == L'*' && i + 1 < line.size() && line[i + 1] == L'*')
+			{
+				i += 2;
+				continue;
+			}
+			cleaned.push_back(line[i++]);
 		}
-		return s;
+		line.swap(cleaned);
 	}
 
 	// 将大模型返回的 Markdown 式文本转换为适合普通编辑框显示的简洁排版。
 	std::wstring BeautifyFeedback(const std::wstring& raw)
 	{
 		std::wstring out;
+		out.reserve(raw.size());
 		bool first = true;
 		size_t pos = 0;
 		while (pos <= raw.size())
@@ -1312,8 +1363,7 @@ namespace
 			}
 
 			// 去掉普通编辑框无法渲染的 Markdown 强调/代码符号（保留下划线，避免破坏填空/变量）。
-			line = ReplaceAll(line, L"**", L"");
-			line = ReplaceAll(line, L"`", L"");
+			StripInlineMarkdownSymbols(line);
 
 			// 无序列表符号统一为圆点。
 			if (line.rfind(L"- ", 0) == 0 || line.rfind(L"* ", 0) == 0 || line.rfind(L"+ ", 0) == 0)
@@ -1546,7 +1596,18 @@ namespace
 
 		quota.evalHeld = true;
 		PostStatus(p->hwnd, L"正在调用口语评测接口…");
-		EvalResult er = EvaluateSpeech(p->eval, p->eval.appId, p->refText, p->wav);
+		EvalResult er;
+		try
+		{
+			// EvaluateSpeech 一旦进入就可能已发送音频并产生计费；若异常逃出，不能当作未计费而退额度。
+			er = EvaluateSpeech(p->eval, p->eval.appId, p->refText, p->wav);
+		}
+		catch (...)
+		{
+			quota.evalHeld = false; // 保守保留额度，避免可能已计费的请求突破每日上限
+			PostEvalFailure(p->hwnd, L"评测请求处理时发生内部异常，本次额度按可能已计费保留，请稍后重试。");
+			return;
+		}
 		if (!er.success)
 		{
 			quota.evalHeld = false;
@@ -1658,7 +1719,7 @@ namespace
 		}
 	}
 
-	DWORD WINAPI ProcessThread(LPVOID lp)
+	unsigned __stdcall ProcessThread(LPVOID lp)
 	{
 		auto* p = static_cast<ProcessParams*>(lp);
 		HWND hwnd = p->hwnd;
@@ -1809,7 +1870,7 @@ namespace
 			return;
 		}
 
-		HANDLE hThread = CreateThread(nullptr, 0, ProcessThread, p, 0, nullptr);
+		HANDLE hThread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, ProcessThread, p, 0, nullptr));
 		if (hThread)
 		{
 			CloseHandle(hThread);
@@ -1916,8 +1977,15 @@ namespace
 			}
 
 			ClearResultUi(hwnd);
+			// 先启动轮询定时器。若定时器创建失败，就不启动录音，避免手动停止后界面永远卡在“正在停止”。
+			if (::SetTimer(hwnd, kRecordPollTimer, 100, nullptr) == 0)
+			{
+				MessageBoxW(hwnd, L"无法启动录音轮询定时器，本次录音未开始。", L"录音失败", MB_ICONERROR);
+				return;
+			}
 			if (!g_recorder.Start(15))
 			{
+				::KillTimer(hwnd, kRecordPollTimer);
 				MessageBoxW(hwnd, g_recorder.LastError().c_str(), L"录音失败", MB_ICONERROR);
 				return;
 			}
@@ -1926,8 +1994,6 @@ namespace
 			g_recordStartTick = ::GetTickCount64();
 			g_recordStopTick = 0;
 			g_recordHangWarned = false;
-			// 启动轮询定时器：录音线程结束（手动停止或15秒自动停止）后自动收尾
-			SetTimer(hwnd, kRecordPollTimer, 100, nullptr);
 		}
 		else
 		{
@@ -2019,6 +2085,17 @@ namespace
 		UpdateUsage(hwnd);
 	}
 
+	std::wstring CapTextForChatHistory(const std::wstring& s)
+	{
+		constexpr size_t kMaxHistoryChars = 8000;
+		if (s.size() <= kMaxHistoryChars) return s;
+		size_t cut = kMaxHistoryChars;
+		if (cut > 0 && s[cut - 1] >= 0xD800 && s[cut - 1] <= 0xDBFF) --cut; // 不拆开 UTF-16 代理对
+		std::wstring out = s.substr(0, cut);
+		out += L"…";
+		return out;
+	}
+
 	void HandleChatResult(HWND hwnd, const ChatFlowResult& r)
 	{
 		if (!r.ok)
@@ -2028,12 +2105,43 @@ namespace
 			UpdateUsage(hwnd);
 			return;
 		}
-		// 记录助手回复，作为后续轮次的多轮对话上下文（最多保留最近 4 轮）。
-		g_chatHistory.push_back(r.feedback);
+		// 记录助手回复，作为后续轮次的多轮对话上下文（最多保留最近 4 轮，并限制单条长度防止上下文膨胀）。
+		g_chatHistory.push_back(CapTextForChatHistory(r.feedback));
 		while (g_chatHistory.size() > 4) g_chatHistory.erase(g_chatHistory.begin());
 		SetDlgItemTextW(hwnd, IDC_FEEDBACK_EDIT, BeautifyFeedback(r.feedback).c_str());
 		SetStatus(hwnd, L"完成。");
 		UpdateUsage(hwnd);
+	}
+
+	// 窗口关闭前丢弃已投递但未处理的带堆对象自定义消息，避免线程投递后窗口销毁导致泄漏。
+	void DiscardPendingOwnedMessages(HWND hwnd)
+	{
+		MSG msg{};
+		while (::PeekMessageW(&msg, hwnd, WM_APP + 1, WM_APP + 10, PM_REMOVE))
+		{
+			switch (msg.message)
+			{
+			case WM_APP_STATUS:
+			case WM_APP_EVAL_FEEDBACK:
+			case WM_APP_RECORD_PLAY_ERROR:
+				delete reinterpret_cast<std::wstring*>(msg.lParam);
+				break;
+			case WM_APP_EVAL_RESULT:
+				delete reinterpret_cast<EvalFlowResult*>(msg.lParam);
+				break;
+			case WM_APP_CHAT_RESULT:
+				delete reinterpret_cast<ChatFlowResult*>(msg.lParam);
+				break;
+			case WM_APP_EVAL_SCORE:
+				delete reinterpret_cast<EvalScoreResult*>(msg.lParam);
+				break;
+			case WM_APP_SPEECH_ERROR:
+				delete reinterpret_cast<SpeechErrorMsg*>(msg.lParam);
+				break;
+			default:
+				break; // SPEECH_DONE / RECORD_PLAY_DONE / SPEECH_STOPPED 无堆对象
+			}
+		}
 	}
 
 	INT_PTR CALLBACK MainDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -2255,7 +2363,7 @@ namespace
 			return TRUE;
 		}
 		case WM_APP_RECORD_PLAY_DONE:
-			if (!g_playingRecording) return TRUE;
+			if (!g_playingRecording || static_cast<unsigned>(wp) != g_playGeneration.load()) return TRUE;
 			// 播放自然结束：复位按钮和状态。
 			WaitAndReleaseHandle(g_playThread, 3000);
 			g_playingRecording = false;
@@ -2264,7 +2372,7 @@ namespace
 			return TRUE;
 		case WM_APP_RECORD_PLAY_ERROR: {
 			auto* s = reinterpret_cast<std::wstring*>(lp);
-			if (!g_playingRecording)
+			if (!g_playingRecording || static_cast<unsigned>(wp) != g_playGeneration.load())
 			{
 				delete s;
 				return TRUE;
@@ -2398,6 +2506,7 @@ namespace
 				}
 			}
 			KillTimer(hwnd, kRecordPollTimer);
+			DiscardPendingOwnedMessages(hwnd);
 			EndDialog(hwnd, 0);
 			return TRUE;
 		}
@@ -2478,11 +2587,11 @@ namespace
 		limits.dailyLlmLimit = llmLimit;
 
 		const bool saved = SaveConfig(eval, llm, limits);
-		g_eval = std::move(eval);
-		g_llm = std::move(llm);
-		g_limits = limits;
 		if (saved)
 		{
+			g_eval = std::move(eval);
+			g_llm = std::move(llm);
+			g_limits = limits;
 			if (ConfigHasDecryptFailure())
 			{
 				MessageBoxW(hwnd, L"其余设置已保存；无法解密的旧密钥仍保留原密文，请重新填写对应密钥。", L"提示", MB_ICONINFORMATION);
@@ -2494,7 +2603,8 @@ namespace
 		}
 		else
 		{
-			MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限、磁盘写入失败，或密钥加密失败（加密失败时不会降级为明文写入）。\n可能仅有部分字段写入成功；本次进程内仍使用当前填写的值，请检查配置文件与写入权限。",
+			// 保存失败时不提交内存配置，避免界面显示新值但重启后又回到旧配置。
+			MessageBoxW(hwnd, L"设置写入 SpeakCraft.ini 失败：exe 所在目录可能没有写权限、磁盘写入失败，或密钥加密失败（加密失败时不会降级为明文写入）。\n本次设置未应用，进程内仍使用原配置；可能仅有部分字段写入配置文件，请检查配置文件与写入权限。",
 				L"提示", MB_ICONWARNING);
 		}
 		EndDialog(hwnd, 0);
@@ -2676,19 +2786,26 @@ namespace
 
 	std::wstring TryLoadBooks()
 	{
-		std::wstring foundDir;
-		std::vector<std::wstring> candidates = BuildBookCandidates();
-
-		for (const auto& dir : candidates)
+		try
 		{
-			if (!DirHasJson(dir)) continue;
-			if (g_books.LoadFromDirectory(dir))
+			std::wstring foundDir;
+			std::vector<std::wstring> candidates = BuildBookCandidates();
+
+			for (const auto& dir : candidates)
 			{
-				foundDir = dir;
-				break;
+				if (!DirHasJson(dir)) continue;
+				if (g_books.LoadFromDirectory(dir))
+				{
+					foundDir = dir;
+					break;
+				}
 			}
+			return foundDir;
 		}
-		return foundDir;
+		catch (...)
+		{
+			return L"";
+		}
 	}
 
 } // namespace
@@ -2721,24 +2838,32 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 	icc.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
 	::InitCommonControlsEx(&icc);
 
-	LoadConfig(g_eval, g_llm, g_limits);
+	try { LoadConfig(g_eval, g_llm, g_limits); } catch (...) {}
 
 	// 教材路径：自动搜索多个候选目录（exe 同级 /books、VS 调试工作目录、项目目录等）
-	std::wstring loadedDir = TryLoadBooks();
+	std::wstring loadedDir;
+	try { loadedDir = TryLoadBooks(); } catch (...) {}
 	(void)loadedDir;
 
 	if (g_books.Lessons().empty())
 	{
-		std::wstring msg = L"未找到或无法解析教材文件。\n\n";
-		msg += L"程序已尝试搜索以下目录：\n";
-		for (const auto& dir : BuildBookCandidates())
+		try
 		{
-			msg += L" " + dir + L"\n";
+			std::wstring msg = L"未找到或无法解析教材文件。\n\n";
+			msg += L"程序已尝试搜索以下目录：\n";
+			for (const auto& dir : BuildBookCandidates())
+			{
+				msg += L" " + dir + L"\n";
+			}
+			msg += L"\n请将标准 JSON 教材放入以上任一目录的 books 文件夹中，\n"
+				L"例如 books\\new_concept_1.json。\n\n"
+				L"注意：JSON 文件编码必须为 UTF-8（可带 BOM）或 UTF-16。";
+			MessageBoxW(nullptr, msg.c_str(), L"SpeakCraft - 教材加载失败", MB_ICONWARNING);
 		}
-		msg += L"\n请将标准 JSON 教材放入以上任一目录的 books 文件夹中，\n"
-			L"例如 books\\new_concept_1.json。\n\n"
-			L"注意：JSON 文件编码必须为 UTF-8（可带 BOM）或 UTF-16。";
-		MessageBoxW(nullptr, msg.c_str(), L"SpeakCraft - 教材加载失败", MB_ICONWARNING);
+		catch (...)
+		{
+			MessageBoxW(nullptr, L"未找到或无法解析教材文件，且展示搜索路径时内存不足。", L"SpeakCraft - 教材加载失败", MB_ICONWARNING);
+		}
 	}
 
 	DialogBoxParamW(hInstance, MAKEINTRESOURCEW(IDD_MAIN_DIALOG), nullptr, MainDlgProc, 0);
