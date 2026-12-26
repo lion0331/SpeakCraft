@@ -5,12 +5,15 @@
 //  提供与 nlohmann/json 兼容的常用子集 API（parse / operator[] / get<T> /
 //  is_* / contains / value / escape）。本项目仅使用该子集。
 //
-//  若需要完整实现，可将本文件直接替换为官方 nlohmann/json.hpp，
-//  现有代码无需任何修改。
+//  注意：这是项目自带的轻量实现，额外提供 utf8_to_wide / wide_to_utf8 /
+//  json::escape / std::wstring 构造等本项目专用扩展，不能与官方 nlohmann/json.hpp
+//  直接互换（若改用官方库，需要修改 llm_api.cpp / eval_api.cpp / book_json.cpp 中的扩展调用）。
 // ============================================================================
 
 #include <windows.h>
 
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -189,6 +192,8 @@ public:
     static json parse(const std::string& text);
 
 private:
+    static constexpr int kMaxDepth = 512;
+
     static void append_utf8(std::string& out, uint32_t cp) {
         if (cp <= 0x7F) {
             out += static_cast<char>(cp);
@@ -219,6 +224,9 @@ private:
             char c = s[i++];
             if (c == '"') return out;
             if (c != '\\') {
+                // RFC 8259 禁止字符串中出现未转义的 U+0000~U+001F 控制字符。
+                if (static_cast<unsigned char>(c) < 0x20)
+                    throw std::runtime_error("json: unescaped control character in string");
                 out += c;
                 continue;
             }
@@ -244,23 +252,28 @@ private:
                         else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
                         else throw std::runtime_error("json: bad unicode hex");
                     }
-                    // 处理代理对
-                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                    // 处理代理对；不允许孤立代理项（否则会生成非法 UTF-8）。
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (!(i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u')) {
+                            throw std::runtime_error("json: lone high surrogate");
+                        }
                         uint32_t lo = 0;
                         size_t j = i + 2;
-                        bool ok = true;
                         for (int k = 0; k < 4; ++k) {
                             char h = s[j++];
                             lo <<= 4;
                             if (h >= '0' && h <= '9') lo |= (h - '0');
                             else if (h >= 'a' && h <= 'f') lo |= (h - 'a' + 10);
                             else if (h >= 'A' && h <= 'F') lo |= (h - 'A' + 10);
-                            else { ok = false; break; }
+                            else throw std::runtime_error("json: bad unicode hex");
                         }
-                        if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                            i = j;
+                        if (lo < 0xDC00 || lo > 0xDFFF) {
+                            throw std::runtime_error("json: invalid low surrogate");
                         }
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i = j;
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        throw std::runtime_error("json: lone low surrogate");
                     }
                     append_utf8(out, cp);
                     break;
@@ -272,7 +285,8 @@ private:
         throw std::runtime_error("json: unterminated string");
     }
 
-    static json parse_value(const std::string& s, size_t& i) {
+    static json parse_value(const std::string& s, size_t& i, int depth) {
+        if (depth > kMaxDepth) throw std::runtime_error("json: nesting too deep");
         skip_ws(s, i);
         if (i >= s.size()) throw std::runtime_error("json: unexpected end");
         char c = s[i];
@@ -289,7 +303,7 @@ private:
                 skip_ws(s, i);
                 if (i >= s.size() || s[i] != ':') throw std::runtime_error("json: expected ':'");
                 ++i;
-                json val = parse_value(s, i);
+                json val = parse_value(s, i, depth + 1);
                 (*p)[key] = std::move(val);
                 skip_ws(s, i);
                 if (i < s.size() && s[i] == ',') { ++i; continue; }
@@ -306,7 +320,7 @@ private:
             skip_ws(s, i);
             if (i < s.size() && s[i] == ']') { ++i; return arr; }
             while (i < s.size()) {
-                json val = parse_value(s, i);
+                json val = parse_value(s, i, depth + 1);
                 p->push_back(std::move(val));
                 skip_ws(s, i);
                 if (i < s.size() && s[i] == ',') { ++i; continue; }
@@ -320,24 +334,58 @@ private:
         if (s.compare(i, 5, "false") == 0) { i += 5; return json(false); }
         if (s.compare(i, 4, "null") == 0) { i += 4; return json(nullptr); }
 
-        // number
-        size_t start = i;
-        bool is_float = false;
-        if (i < s.size() && (s[i] == '-' || s[i] == '+')) ++i;
-        while (i < s.size() && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.' || s[i] == 'e' || s[i] == 'E' || s[i] == '+' || s[i] == '-')) {
-            if (s[i] == '.' || s[i] == 'e' || s[i] == 'E') is_float = true;
+        // number（严格 RFC 8259 语法：可选负号、整数、可选小数、可选指数）
+        auto isDigit = [](char ch) { return ch >= '0' && ch <= '9'; };
+        const size_t start = i;
+        if (i < s.size() && s[i] == '-') ++i;
+        if (i >= s.size() || !isDigit(s[i])) throw std::runtime_error("json: invalid number");
+        if (s[i] == '0') {
             ++i;
+        } else {
+            while (i < s.size() && isDigit(s[i])) ++i;
         }
-        if (start == i) throw std::runtime_error("json: invalid value");
+        bool is_float = false;
+        if (i < s.size() && s[i] == '.') {
+            is_float = true;
+            ++i;
+            if (i >= s.size() || !isDigit(s[i])) throw std::runtime_error("json: invalid number");
+            while (i < s.size() && isDigit(s[i])) ++i;
+        }
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+            is_float = true;
+            ++i;
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+            if (i >= s.size() || !isDigit(s[i])) throw std::runtime_error("json: invalid number");
+            while (i < s.size() && isDigit(s[i])) ++i;
+        }
         std::string num = s.substr(start, i - start);
-        if (is_float) return json(std::strtod(num.c_str(), nullptr));
-        return json(static_cast<int64_t>(std::strtoll(num.c_str(), nullptr, 10)));
+        if (is_float) {
+            char* end = nullptr;
+            errno = 0;
+            double v = std::strtod(num.c_str(), &end);
+            if (!end || *end != '\0' || errno == ERANGE || !std::isfinite(v))
+                throw std::runtime_error("json: number out of range");
+            return json(v);
+        }
+        char* end = nullptr;
+        errno = 0;
+        long long v = std::strtoll(num.c_str(), &end, 10);
+        if (!end || *end != '\0' || errno == ERANGE)
+            throw std::runtime_error("json: integer out of range");
+        return json(static_cast<int64_t>(v));
     }
 };
 
 inline json json::parse(const std::string& text) {
     size_t i = 0;
-    json result = parse_value(text, i);
+    // 容错：跳过 UTF-8 BOM（部分 Windows 程序写入教材/接口响应时可能带 BOM）。
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        i = 3;
+    }
+    json result = parse_value(text, i, 0);
     skip_ws(text, i);
     if (i != text.size()) throw std::runtime_error("json: trailing characters");
     return result;

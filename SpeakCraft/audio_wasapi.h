@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -26,18 +27,21 @@ public:
     // 等待采集线程结束并生成 WAV。
     bool WaitUntilFinished(DWORD timeoutMs);
 
-    const std::vector<uint8_t>& WavData() const { return m_wav; }
-    std::wstring LastError() const { return m_error; }
+    // 线程安全地获取录音数据副本 / 最近错误副本。
+    std::vector<uint8_t> WavData() const;
+    std::wstring LastError() const;
 
 private:
     static DWORD WINAPI ThreadProc(LPVOID param);
     void Run();
     void BuildWav(const std::vector<uint8_t>& pcm);
+    void SetError(const std::wstring& error);
 
     HANDLE m_thread = nullptr;
     HANDLE m_stopEvent = nullptr;   // 手动重置事件：停止信号一旦置位保持有效
     LONG m_recording = 0;
     int m_maxSeconds = 15;
+    mutable std::mutex m_mutex;     // 保护 m_wav / m_error
     std::vector<uint8_t> m_wav;
     std::wstring m_error;
 };

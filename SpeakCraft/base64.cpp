@@ -1,5 +1,7 @@
 ﻿#include "base64.h"
 
+#include <cstdint>
+
 namespace base64 {
 
 static const char kTable[] =

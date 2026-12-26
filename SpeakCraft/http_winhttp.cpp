@@ -9,6 +9,8 @@
 
 namespace {
 
+constexpr size_t kMaxResponseBytes = 16u * 1024u * 1024u; // 16MB 响应体上限
+
 std::wstring Utf8ToWide(const std::string& s) {
  if (s.empty()) return L"";
  int len = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -35,15 +37,39 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
  size_t schemePos = url.find(L"://");
  size_t hostStart = (schemePos == std::wstring::npos) ? 0 : schemePos + 3;
 
- std::wstring scheme = (schemePos == std::wstring::npos) ? L"https" : url.substr(0, schemePos);
+ std::wstring scheme = (schemePos == std::wstring::npos) ? L"https" : LowerWide(url.substr(0, schemePos));
+ if (scheme != L"https" && scheme != L"http") return false;
  parts.https = (scheme == L"https");
 
- size_t hostEnd = url.find(L'/', hostStart);
+ // 同时兼容 https://host/path、https://host?x=1、https://host#frag 三种写法。
+ size_t hostEnd = url.find_first_of(L"/?#", hostStart);
  std::wstring hostPort = (hostEnd == std::wstring::npos)
  ? url.substr(hostStart)
  : url.substr(hostStart, hostEnd - hostStart);
- parts.path = (hostEnd == std::wstring::npos) ? L"/" : url.substr(hostEnd);
+ if (hostEnd == std::wstring::npos)
+  parts.path = L"/";
+ else if (url[hostEnd] == L'?')
+  parts.path = L"/" + url.substr(hostEnd);
+ else if (url[hostEnd] == L'#')
+  parts.path = L"/";
+ else
+  parts.path = url.substr(hostEnd);
 
+ // 去掉可能存在的 userinfo（user:pass@host），虽然本项目不会用到。
+ size_t atPos = hostPort.rfind(L'@');
+ if (atPos != std::wstring::npos) hostPort = hostPort.substr(atPos + 1);
+
+ if (!hostPort.empty() && hostPort.front() == L'[') {
+ // IPv6 字面量：[::1]:443
+ size_t close = hostPort.find(L']');
+ if (close == std::wstring::npos) return false;
+ parts.host = LowerWide(hostPort.substr(1, close - 1));
+ parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+ if (close + 1 < hostPort.size() && hostPort[close + 1] == L':') {
+ parts.port = static_cast<INTERNET_PORT>(_wtoi(hostPort.substr(close + 2).c_str()));
+ if (parts.port == 0) parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+ }
+ } else {
  size_t colon = hostPort.rfind(L':');
  if (colon != std::wstring::npos) {
  parts.host = LowerWide(hostPort.substr(0, colon));
@@ -53,8 +79,15 @@ bool ParseUrl(const std::wstring& url, UrlParts& parts) {
  parts.host = LowerWide(hostPort);
  parts.port = parts.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
  }
+ }
 
  return !parts.host.empty();
+}
+
+bool IsPreSendFailure(DWORD err) {
+ // 仅这些错误可以确定性认为请求尚未到达服务端，重试不会造成重复调用/重复计费。
+ return err == ERROR_WINHTTP_CANNOT_CONNECT ||
+ err == ERROR_WINHTTP_NAME_NOT_RESOLVED;
 }
 
 } // namespace
@@ -70,27 +103,33 @@ HttpResponse HttpPost(const std::wstring& url,
  return result;
  }
 
- // 简单重试：最多 3 次，仅针对网络层失败（HTTP 4xx/5xx 不重试）
+ // 仅在“请求确定尚未发出”的网络层失败上重试；请求发出后的任何失败不重试，
+ // 避免大模型请求已被服务端处理并计费、客户端又重复提交。
  for (int attempt = 1; attempt <= 3; ++attempt) {
  result = HttpResponse{};
  result.url = url;
 
+ DWORD receiveTimeout = (std::max)(timeoutMs, static_cast<DWORD>(120000));
  HINTERNET hSession = ::WinHttpOpen(L"SpeakCraft/1.0",
  WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
  WINHTTP_NO_PROXY_NAME,
  WINHTTP_NO_PROXY_BYPASS,
  0);
  if (!hSession) {
- result.error = L"WinHttpOpen 失败, 错误码 " + std::to_wstring(::GetLastError());
- if (attempt < 3) { ::Sleep(600 * attempt); continue; }
+ DWORD err = ::GetLastError();
+ result.error = L"WinHttpOpen 失败, 错误码 " + std::to_wstring(err);
+ if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
+ // 在 session 上也设置超时，WinHttpConnect 的 DNS/连接阶段才会遵守传入的超时。
+ ::WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, receiveTimeout);
 
  HINTERNET hConnect = ::WinHttpConnect(hSession, parts.host.c_str(), parts.port, 0);
  if (!hConnect) {
- result.error = L"WinHttpConnect 失败, 错误码 " + std::to_wstring(::GetLastError());
+ DWORD err = ::GetLastError();
+ result.error = L"WinHttpConnect 失败, 错误码 " + std::to_wstring(err);
  ::WinHttpCloseHandle(hSession);
- if (attempt < 3) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
@@ -103,25 +142,29 @@ HttpResponse HttpPost(const std::wstring& url,
  WINHTTP_DEFAULT_ACCEPT_TYPES,
  flags);
  if (!hRequest) {
- result.error = L"WinHttpOpenRequest 失败, 错误码 " + std::to_wstring(::GetLastError());
+ DWORD err = ::GetLastError();
+ result.error = L"WinHttpOpenRequest 失败, 错误码 " + std::to_wstring(err);
  ::WinHttpCloseHandle(hConnect);
  ::WinHttpCloseHandle(hSession);
- if (attempt < 3) { ::Sleep(600 * attempt); continue; }
+ if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
  // 大模型（尤其多模态）生成过程中可能长时间不返回数据，
  // 若接收超时与整体超时相同，容易在生成阶段触发 12002 (ERROR_WINHTTP_TIMEOUT)。
  // 这里保持解析/连接/发送超时不变，单独放宽接收超时。
- DWORD receiveTimeout = (std::max)(timeoutMs, static_cast<DWORD>(120000));
  ::WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, receiveTimeout);
 
- // 逐个添加调用方提供的请求头；Host 由 WinHTTP 根据连接主机生成。
+ // 启用 WinHTTP 自动解压（Win8.1+），防止代理/服务端返回 gzip/deflate 响应时把压缩数据交给 JSON 解析。
+ {
+  DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+  ::WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+ }
+
+ // 逐个添加调用方提供的请求头；Host 由 WinHTTP 根据连接主机生成，调用方若显式传入则覆盖。
  for (const auto& h : headers) {
  std::wstring oneHeader = Utf8ToWide(h.first + ": " + h.second);
- DWORD addFlags = (_stricmp(h.first.c_str(), "Host") == 0)
- ? WINHTTP_ADDREQ_FLAG_REPLACE
- : WINHTTP_ADDREQ_FLAG_ADD;
+ DWORD addFlags = WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE;
  if (!::WinHttpAddRequestHeaders(hRequest,
  oneHeader.c_str(),
  static_cast<DWORD>(-1L),
@@ -143,11 +186,13 @@ HttpResponse HttpPost(const std::wstring& url,
  static_cast<DWORD>(body.size()),
  0);
  if (!sent) {
- result.error = L"WinHttpSendRequest 失败, 错误码 " + std::to_wstring(::GetLastError());
+ DWORD err = ::GetLastError();
+ result.error = L"WinHttpSendRequest 失败, 错误码 " + std::to_wstring(err);
  ::WinHttpCloseHandle(hRequest);
  ::WinHttpCloseHandle(hConnect);
  ::WinHttpCloseHandle(hSession);
- if (attempt < 3) { ::Sleep(600 * attempt); continue; }
+ // 连接阶段失败可重试；其余（可能已发出请求）直接返回。
+ if (attempt < 3 && IsPreSendFailure(err)) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
@@ -157,7 +202,6 @@ HttpResponse HttpPost(const std::wstring& url,
  ::WinHttpCloseHandle(hRequest);
  ::WinHttpCloseHandle(hConnect);
  ::WinHttpCloseHandle(hSession);
- if (attempt < 3) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
@@ -173,12 +217,27 @@ HttpResponse HttpPost(const std::wstring& url,
  ::WinHttpCloseHandle(hRequest);
  ::WinHttpCloseHandle(hConnect);
  ::WinHttpCloseHandle(hSession);
- if (attempt < 3) { ::Sleep(600 * attempt); continue; }
  return result;
  }
  result.status = status;
 
- // 读取完整响应体；任何读取失败都视为网络层失败，交由重试逻辑处理。
+ // 响应体有上限，防止异常服务端返回超大内容耗尽内存。
+ DWORD contentLength = 0;
+ DWORD contentLengthSize = sizeof(contentLength);
+ bool hasContentLength = ::WinHttpQueryHeaders(hRequest,
+ WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+ WINHTTP_HEADER_NAME_BY_INDEX,
+ &contentLength,
+ &contentLengthSize,
+ WINHTTP_NO_HEADER_INDEX) != FALSE;
+ if (hasContentLength && contentLength > kMaxResponseBytes) {
+ result.error = L"响应体过大: " + std::to_wstring(contentLength) + L" 字节";
+ ::WinHttpCloseHandle(hRequest);
+ ::WinHttpCloseHandle(hConnect);
+ ::WinHttpCloseHandle(hSession);
+ return result;
+ }
+
  bool readOk = true;
  DWORD available = 0;
  do {
@@ -189,6 +248,11 @@ HttpResponse HttpPost(const std::wstring& url,
  break;
  }
  if (available == 0) break;
+ if (result.body.size() + available > kMaxResponseBytes) {
+ result.error = L"响应体超过上限（16MB），已中止读取";
+ readOk = false;
+ break;
+ }
  std::vector<char> chunk(available);
  DWORD read = 0;
  if (!::WinHttpReadData(hRequest, chunk.data(), available, &read)) {
@@ -196,33 +260,29 @@ HttpResponse HttpPost(const std::wstring& url,
  readOk = false;
  break;
  }
- if (read > 0) result.body.append(chunk.data(), read);
+ if (read == 0)
+ {
+ result.error = L"读取响应中断（WinHttpReadData 返回 0 字节）";
+ readOk = false;
+ break;
+ }
+ result.body.append(chunk.data(), read);
  } while (available > 0);
 
  if (!readOk) {
  ::WinHttpCloseHandle(hRequest);
  ::WinHttpCloseHandle(hConnect);
  ::WinHttpCloseHandle(hSession);
- if (attempt < 3) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 
- // 若响应带有 Content-Length，校验是否已读取完整；不完整同样按网络失败重试。
- DWORD contentLength = 0;
- DWORD contentLengthSize = sizeof(contentLength);
- if (::WinHttpQueryHeaders(hRequest,
- WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
- WINHTTP_HEADER_NAME_BY_INDEX,
- &contentLength,
- &contentLengthSize,
- WINHTTP_NO_HEADER_INDEX) &&
- result.body.size() < static_cast<size_t>(contentLength)) {
+ // 若响应带有 Content-Length，校验是否已读取完整。
+ if (hasContentLength && result.body.size() < static_cast<size_t>(contentLength)) {
  result.error = L"响应体不完整: 已接收 " + std::to_wstring(result.body.size()) +
   L" 字节, 应为 " + std::to_wstring(contentLength) + L" 字节";
  ::WinHttpCloseHandle(hRequest);
  ::WinHttpCloseHandle(hConnect);
  ::WinHttpCloseHandle(hSession);
- if (attempt < 3) { ::Sleep(600 * attempt); continue; }
  return result;
  }
 

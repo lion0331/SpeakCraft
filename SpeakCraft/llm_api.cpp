@@ -37,9 +37,18 @@ std::wstring NormalizeEndpoint(const std::wstring& endpoint) {
 
  if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
 
- // 分离 scheme://host 与 path，避免在 host 上误拼。
  size_t schemePos = url.find(L"://");
  size_t hostStart = (schemePos == std::wstring::npos) ? 0 : schemePos + 3;
+
+ // 分离 scheme://host、path、query；允许 endpoint 带 ?foo=bar，避免把查询串拼到路径末尾失效。
+ std::wstring query;
+ size_t hashPos = url.find(L'#', hostStart);
+ if (hashPos != std::wstring::npos) url = url.substr(0, hashPos);
+ size_t qPos = url.find(L'?', hostStart);
+ if (qPos != std::wstring::npos) {
+  query = url.substr(qPos);
+  url = url.substr(0, qPos);
+ }
  size_t pathStart = url.find(L'/', hostStart);
 
  std::wstring base = (pathStart == std::wstring::npos) ? url : url.substr(0, pathStart);
@@ -48,18 +57,40 @@ std::wstring NormalizeEndpoint(const std::wstring& endpoint) {
  // 去掉 path 末尾多余的斜杠。
  while (!path.empty() && path.back() == L'/') path.pop_back();
 
- if (path.find(L"/chat/completions") == std::wstring::npos) {
+ const std::wstring lowerPath = ToLower(path);
+ const std::wstring lowerBase = ToLower(base);
+ const bool isDashScope = lowerBase.find(L"dashscope.aliyuncs.com") != std::wstring::npos;
+
  // 阿里云百炼 DashScope 的 OpenAI 兼容路径必须带 /compatible-mode/v1。
- // 用户常只填 https://dashscope.aliyuncs.com，这里自动补全。
- std::wstring lowerBase = ToLower(base);
- if (lowerBase.find(L"dashscope.aliyuncs.com") != std::wstring::npos &&
-  path.find(L"/compatible-mode/") == std::wstring::npos) {
-  path += L"/compatible-mode/v1";
- }
- path += L"/chat/completions";
+ // 仅当用户只填了域名/根路径时自动补全，避免把用户明确填写的其他路径拼坏。
+ if (isDashScope && (path.empty() || path == L"/") &&
+  lowerPath.find(L"/compatible-mode/") == std::wstring::npos) {
+  path = L"/compatible-mode/v1";
  }
 
- return base + path;
+ // 如果用户填的是 .../v1 之类的 base，则补 /chat/completions；
+ // 已经包含 /chat/completions（不区分大小写）则保持原样。
+ if (ToLower(path).find(L"/chat/completions") == std::wstring::npos) {
+  path += L"/chat/completions";
+ }
+
+ return base + path + query;
+}
+
+bool IsInsecureRemoteUrl(const std::wstring& url) {
+ std::wstring lower = ToLower(url);
+ if (lower.rfind(L"http://", 0) != 0) return false;
+ std::wstring hostPort = lower.substr(7);
+ size_t slash = hostPort.find_first_of(L"/?");
+ if (slash != std::wstring::npos) hostPort = hostPort.substr(0, slash);
+ if (hostPort.size() >= 2 && hostPort.front() == L'[') {
+  size_t close = hostPort.find(L']');
+  if (close != std::wstring::npos) hostPort = hostPort.substr(0, close + 1);
+ } else {
+  size_t colon = hostPort.find(L':');
+  if (colon != std::wstring::npos) hostPort = hostPort.substr(0, colon);
+ }
+ return hostPort != L"localhost" && hostPort != L"127.0.0.1" && hostPort != L"[::1]" && hostPort != L"::1";
 }
 
 bool ContainsAny(const std::wstring& lowerModel, const std::vector<std::wstring>& keys) {
@@ -103,15 +134,50 @@ std::wstring HttpErrorText(const std::wstring& prefix, const HttpResponse& http)
  return msg;
 }
 
+// 解析 OpenAI 兼容响应；成功返回 true 并写入 content，否则写入 error。
+bool ParseCompletionResponse(const HttpResponse& http, const std::wstring& label, LlmResult& result) {
+ if (!http.ok) {
+ result.error = label + L"网络请求失败: " + http.error;
+ if (!http.url.empty()) result.error += L"\n请求地址: " + http.url;
+ return false;
+ }
+ if (http.status != 200) {
+ result.error = HttpErrorText(label + L"接口", http);
+ return false;
+ }
+
+ try {
+ nlohmann::json root = nlohmann::json::parse(http.body);
+ // 某些兼容接口会在成功响应中带 "error": null，只有非空 error 才是真错误。
+ if (root.contains("error") && !root["error"].is_null()) {
+ const nlohmann::json& e = root["error"];
+ std::string msg = e.is_object() ? e.value<std::string>("message", "") : std::string();
+ if (msg.empty()) msg = "unknown error";
+ result.error = label + L"接口错误: " + nlohmann::utf8_to_wide(msg);
+ return false;
+ }
+ result.content = ExtractContent(root);
+ result.success = !result.content.empty();
+ if (!result.success) result.error = label + L"返回内容为空";
+ return result.success;
+ } catch (const std::exception& ex) {
+ result.error = label + L"响应解析失败: " + nlohmann::utf8_to_wide(ex.what());
+ if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
+ return false;
+ }
+}
+
 } // namespace
 
 LlmModelKind DetectModelKind(const LlmConfig& cfg) {
- if (cfg.modelType == L"text") return LlmModelKind::Text;
- if (cfg.modelType == L"multimodal") return LlmModelKind::Multimodal;
+ const std::wstring modelType = ToLower(TrimWs(cfg.modelType));
+ if (modelType == L"text") return LlmModelKind::Text;
+ if (modelType == L"multimodal") return LlmModelKind::Multimodal;
 
  std::wstring m = ToLower(cfg.model);
- // 多模态模型常见关键字
- if (ContainsAny(m, {L"omni", L"audio", L"vision", L"realtime", L"4o", L"gemini", L"pixtral", L"vl"})) {
+ // 多模态模型常见关键字（补充了 llava / minicpm-o / audio 等常见命名）。
+ if (ContainsAny(m, {L"omni", L"audio", L"vision", L"realtime", L"4o", L"gemini",
+ L"pixtral", L"vl", L"llava", L"minicpm-o", L"internvl", L"step-audio"})) {
  return LlmModelKind::Multimodal;
  }
  return LlmModelKind::Text;
@@ -128,6 +194,12 @@ LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt) {
  return result;
  }
 
+ const std::wstring url = NormalizeEndpoint(cfg.endpoint);
+ if (IsInsecureRemoteUrl(url)) {
+  result.error = L"大模型接口地址是明文 http://，会明文传输 API Key；请改用 https:// 地址。";
+  return result;
+ }
+
  const std::string model = nlohmann::wide_to_utf8(cfg.model);
  const std::string content = nlohmann::wide_to_utf8(prompt);
 
@@ -139,36 +211,14 @@ LlmResult AskText(const LlmConfig& cfg, const std::wstring& prompt) {
  headers.emplace_back("Content-Type", "application/json");
  headers.emplace_back("Authorization", "Bearer " + nlohmann::wide_to_utf8(cfg.apiKey));
 
- HttpResponse http = HttpPost(NormalizeEndpoint(cfg.endpoint), headers, body, cfg.timeoutMs);
- if (!http.ok) {
- result.error = L"大模型网络请求失败: " + http.error;
- if (!http.url.empty()) result.error += L"\n请求地址: " + http.url;
- return result;
- }
- if (http.status != 200) {
- result.error = HttpErrorText(L"大模型接口", http);
- return result;
- }
-
- try {
- nlohmann::json root = nlohmann::json::parse(http.body);
- if (root.contains("error")) {
- const nlohmann::json& e = root["error"];
- result.error = L"大模型接口错误: " +
- nlohmann::utf8_to_wide(e.value<std::string>("message", ""));
- return result;
- }
- result.content = ExtractContent(root);
- result.success = !result.content.empty();
- if (!result.success) result.error = L"大模型返回内容为空";
- } catch (const std::exception& ex) {
- result.error = L"大模型响应解析失败: " + nlohmann::utf8_to_wide(ex.what());
- if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
- }
+ HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs);
+ ParseCompletionResponse(http, L"大模型", result);
  return result;
 }
 
-LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt, const std::string& audioBase64) {
+LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt,
+ const std::string& audioBase64,
+ const std::vector<std::wstring>& history) {
  LlmResult result;
  if (DetectModelKind(cfg) != LlmModelKind::Multimodal) {
  result.error = L"当前配置的模型不是多模态模型，无法进行音频对话。"
@@ -184,12 +234,29 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt, const std::
  return result;
  }
 
+ const std::wstring url = NormalizeEndpoint(cfg.endpoint);
+ if (IsInsecureRemoteUrl(url)) {
+  result.error = L"大模型接口地址是明文 http://，会明文传输 API Key 和录音；请改用 https:// 地址。";
+  return result;
+ }
+
  const std::string model = nlohmann::wide_to_utf8(cfg.model);
  const std::string text = nlohmann::wide_to_utf8(prompt);
 
+ // 带上历史轮次：每轮用一条占位 user 消息（原始录音未落文本）+ 助手回复，
+ // 让模型能看到自己之前的点评，从而继续上下文。
+ std::string messages;
+ for (const auto& h : history) {
+ if (h.empty()) continue;
+ const std::string hU8 = nlohmann::wide_to_utf8(h);
+ messages += "{\"role\":\"user\",\"content\":\"[上一轮用户口语练习]\"},";
+ messages += "{\"role\":\"assistant\",\"content\":\"" + nlohmann::json::escape(hU8) + "\"},";
+ }
+
  // OpenAI 兼容多模态音频格式：content 为数组，附带 input_audio
  std::string body = "{\"model\":\"" + nlohmann::json::escape(model) + "\","
- "\"messages\":[{\"role\":\"user\",\"content\":["
+ "\"messages\":[" + messages +
+ "{\"role\":\"user\",\"content\":["
  "{\"type\":\"text\",\"text\":\"" + nlohmann::json::escape(text) + "\"},"
  "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" +
  nlohmann::json::escape(audioBase64) + "\",\"format\":\"wav\"}}]}]}";
@@ -198,31 +265,7 @@ LlmResult AskAudio(const LlmConfig& cfg, const std::wstring& prompt, const std::
  headers.emplace_back("Content-Type", "application/json");
  headers.emplace_back("Authorization", "Bearer " + nlohmann::wide_to_utf8(cfg.apiKey));
 
- HttpResponse http = HttpPost(NormalizeEndpoint(cfg.endpoint), headers, body, cfg.timeoutMs);
- if (!http.ok) {
- result.error = L"多模态大模型网络请求失败: " + http.error;
- if (!http.url.empty()) result.error += L"\n请求地址: " + http.url;
- return result;
- }
- if (http.status != 200) {
- result.error = HttpErrorText(L"多模态大模型接口", http);
- return result;
- }
-
- try {
- nlohmann::json root = nlohmann::json::parse(http.body);
- if (root.contains("error")) {
- const nlohmann::json& e = root["error"];
- result.error = L"多模态大模型接口错误: " +
- nlohmann::utf8_to_wide(e.value<std::string>("message", ""));
- return result;
- }
- result.content = ExtractContent(root);
- result.success = !result.content.empty();
- if (!result.success) result.error = L"多模态大模型返回内容为空";
- } catch (const std::exception& ex) {
- result.error = L"多模态大模型响应解析失败: " + nlohmann::utf8_to_wide(ex.what());
- if (!http.body.empty()) result.error += L"\n响应内容: " + BodySnippet(http.body);
- }
+ HttpResponse http = HttpPost(url, headers, body, cfg.timeoutMs);
+ ParseCompletionResponse(http, L"多模态大模型", result);
  return result;
 }

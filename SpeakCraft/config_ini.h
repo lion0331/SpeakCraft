@@ -39,11 +39,23 @@ std::wstring GetExeDir();
 std::wstring GetIniPath();
 
 void LoadConfig(EvalConfig& eval, LlmConfig& llm, Limits& limits);
-void SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limits);
+// 保存配置；返回 false 表示至少有一项写入失败（例如 exe 目录无写权限）。
+bool SaveConfig(const EvalConfig& eval, const LlmConfig& llm, const Limits& limits);
 
-// 计费安全防护：本地每日用量统计与上限校验（超限拒绝并返回 false）
-bool TryConsumeEval();
-bool TryConsumeLlm();
+// 计费安全防护：本地每日用量统计与上限校验。
+// 结果必须区分“达到上限”和“统计文件写入失败”，否则只读目录会被误报为次数超限。
+enum class QuotaStatus
+{
+ Ok = 0,
+ LimitReached,
+ WriteFailed
+};
+
+QuotaStatus TryConsumeEval(int dailyLimit);
+QuotaStatus TryConsumeLlm(int dailyLimit);
+// 请求在本地校验/网络/鉴权阶段失败时退还本次预扣额度。
+void RefundEval();
+void RefundLlm();
 int GetEvalUsedToday();
 int GetLlmUsedToday();
 std::wstring GetUsageText(const Limits& limits);

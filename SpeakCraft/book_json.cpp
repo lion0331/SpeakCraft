@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include "json.hpp"
 
@@ -81,7 +82,12 @@ bool ParseLessonFile(const std::string& text, std::vector<Lesson>& out) {
         for (size_t k = 0; k < sents.size(); ++k) {
             const nlohmann::json& s = sents[k];
             if (s.is_string()) {
-                lesson.sentences.push_back(nlohmann::utf8_to_wide(s.get<std::string>()));
+                std::wstring sentence = nlohmann::utf8_to_wide(s.get<std::string>());
+                // 跳过空句或纯空白句，避免导航停在无法朗读/评测的空条目上。
+                const size_t b = sentence.find_first_not_of(L" \t\r\n");
+                if (b != std::wstring::npos) {
+                    lesson.sentences.push_back(std::move(sentence));
+                }
             }
         }
         if (lesson.book > 0 && lesson.lesson > 0 && !lesson.sentences.empty()) {
@@ -115,20 +121,32 @@ bool BookManager::LoadFromDirectory(const std::wstring& dir) {
     } while (::FindNextFileW(hFind, &fd));
     ::FindClose(hFind);
 
+    // 按文件名排序，保证多个文件出现重复 book/lesson 时保留哪一份是确定的。
+    std::sort(files.begin(), files.end());
     for (const auto& file : files) {
         std::string text = ReadAllText(file);
         if (text.empty()) continue;
+        // 先解析到临时数组，整份文件成功后一次性合并，避免异常时把半份教材留在内存里。
+        std::vector<Lesson> parsed;
         try {
-            ParseLessonFile(text, m_lessons);
+            ParseLessonFile(text, parsed);
         } catch (...) {
-            // 忽略损坏的教材文件，继续加载其他文件
+            continue; // 忽略损坏的教材文件，继续加载其他文件
         }
+        for (auto& lesson : parsed) m_lessons.push_back(std::move(lesson));
     }
 
     std::sort(m_lessons.begin(), m_lessons.end(), [](const Lesson& a, const Lesson& b) {
         if (a.book != b.book) return a.book < b.book;
         return a.lesson < b.lesson;
     });
+
+    // 多个文件里出现相同 book/lesson 时只保留第一份，避免下拉框出现重复课程。
+    m_lessons.erase(std::unique(m_lessons.begin(), m_lessons.end(),
+        [](const Lesson& a, const Lesson& b) {
+            return a.book == b.book && a.lesson == b.lesson;
+        }), m_lessons.end());
+
     return !m_lessons.empty();
 }
 

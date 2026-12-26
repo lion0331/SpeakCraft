@@ -6,8 +6,11 @@
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <map>
@@ -65,57 +68,108 @@ namespace
 
  std::string GenerateUuid()
  {
-  std::random_device rd;
-  std::mt19937 gen(rd());
-  std::uniform_int_distribution<uint32_t> dist;
-  char buf[64];
+  // 使用系统安全随机数生成 RFC 4122 v4 格式 UUID。
+  unsigned char b[16] = {};
+  if (::BCryptGenRandom(nullptr, b, sizeof(b), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+  {
+   std::random_device rd;
+   for (auto& x : b) x = static_cast<unsigned char>(rd() & 0xFF);
+  }
+  b[6] = static_cast<unsigned char>((b[6] & 0x0F) | 0x40); // version 4
+  b[8] = static_cast<unsigned char>((b[8] & 0x3F) | 0x80); // variant 10xx
+  char buf[64] = {};
   std::snprintf(buf, sizeof(buf),
-                "%08x-%04x-%04x-%04x-%012llx",
-                dist(gen),
-                dist(gen) & 0xFFFF,
-                dist(gen) & 0xFFFF,
-                dist(gen) & 0xFFFF,
-                (unsigned long long)dist(gen) << 32 | dist(gen));
+                "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
   return std::string(buf);
  }
 
  std::string GenerateNonce()
  {
-  std::random_device rd;
-  std::mt19937_64 gen(rd());
-  // 官方要求：随机正整数，最长 10 位。
-  std::uniform_int_distribution<uint64_t> dist(1000000000ull, 9999999999ull);
-  return std::to_string(dist(gen));
+  // 官方要求：随机正整数，最长 10 位。保守限制在 32 位有符号正整数范围内，避免服务端溢出。
+  uint32_t v = 0;
+  if (::BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&v), sizeof(v),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+  {
+   std::random_device rd;
+   v = rd();
+  }
+  v &= 0x7FFFFFFFu;
+  if (v == 0) v = 1;
+  return std::to_string(v);
+ }
+
+ std::wstring HexStatus(const wchar_t* step, LONG status)
+ {
+  wchar_t buf[128] = {};
+  _snwprintf_s(buf, _TRUNCATE, L"%ls 失败（0x%08lX）", step, static_cast<unsigned long>(status));
+  return buf;
  }
 
  // BCrypt HMAC‑SHA1
- bool BcryptHmacSha1(const std::string& key, const std::string& data, std::vector<uint8_t>& outHash)
+ bool BcryptHmacSha1(const std::string& key, const std::string& data, std::vector<uint8_t>& outHash, std::wstring* diag)
  {
   BCRYPT_ALG_HANDLE hAlg = nullptr;
   BCRYPT_HASH_HANDLE hHash = nullptr;
   ULONG hashObjLen = 0;
+  ULONG propResult = 0;
   std::vector<uint8_t> hashObjBuf;
   const ULONG hashOutLen = 20;
-  outHash.resize(hashOutLen);
+  outHash.assign(hashOutLen, 0);
 
-  if (BCryptOpenAlgorithmProvider(&hAlg, L"SHA1", nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0)
-   return false;
-
-  BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&hashObjLen, sizeof(hashObjLen), nullptr, 0);
-  hashObjBuf.resize(hashObjLen);
-
-  if (BCryptCreateHash(hAlg, &hHash, hashObjBuf.data(), hashObjLen,
-                       reinterpret_cast<PUCHAR>(const_cast<char*>(key.data())), (ULONG)key.size(), 0) != 0)
+  LONG st = ::BCryptOpenAlgorithmProvider(&hAlg, L"SHA1", nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG);
+  if (st != 0)
   {
-   BCryptCloseAlgorithmProvider(hAlg, 0);
+   if (diag) *diag = HexStatus(L"BCryptOpenAlgorithmProvider", st);
    return false;
   }
-  BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())), (ULONG)data.size(), 0);
-  BCryptFinishHash(hHash, outHash.data(), hashOutLen, 0);
 
-  BCryptDestroyHash(hHash);
-  BCryptCloseAlgorithmProvider(hAlg, 0);
-  return true;
+  bool ok = false;
+  do
+  {
+   // CNG 要求 pcbResult 不能为空，否则返回 STATUS_INVALID_PARAMETER。
+   st = ::BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH,
+                            reinterpret_cast<PUCHAR>(&hashObjLen), sizeof(hashObjLen),
+                            &propResult, 0);
+   if (st != 0 || hashObjLen == 0 || propResult != sizeof(ULONG))
+   {
+    if (diag) *diag = st != 0 ? HexStatus(L"BCryptGetProperty", st) : L"BCryptGetProperty 返回异常对象长度";
+    break;
+   }
+
+   hashObjBuf.resize(hashObjLen);
+   st = ::BCryptCreateHash(hAlg, &hHash, hashObjBuf.data(), hashObjLen,
+                           reinterpret_cast<PUCHAR>(const_cast<char*>(key.data())),
+                           (ULONG)key.size(), 0);
+   if (st != 0)
+   {
+    if (diag) *diag = HexStatus(L"BCryptCreateHash", st);
+    break;
+   }
+
+   st = ::BCryptHashData(hHash,
+                         reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                         (ULONG)data.size(), 0);
+   if (st != 0)
+   {
+    if (diag) *diag = HexStatus(L"BCryptHashData", st);
+    break;
+   }
+
+   st = ::BCryptFinishHash(hHash, outHash.data(), hashOutLen, 0);
+   if (st != 0)
+   {
+    if (diag) *diag = HexStatus(L"BCryptFinishHash", st);
+    break;
+   }
+
+   ok = true;
+  } while (false);
+
+  if (hHash) ::BCryptDestroyHash(hHash);
+  ::BCryptCloseAlgorithmProvider(hAlg, 0);
+  return ok;
  }
 
  std::string Base64Encode(const uint8_t* data, size_t len)
@@ -132,11 +186,13 @@ namespace
   return res;
  }
 
- std::string HmacSha1Base64(const std::string& key, const std::string& data)
+ std::string HmacSha1Base64(const std::string& key, const std::string& data, std::wstring* diag = nullptr)
  {
   std::vector<uint8_t> hash;
-  if (!BcryptHmacSha1(key, data, hash)) return "";
-  return Base64Encode(hash.data(), hash.size());
+  if (!BcryptHmacSha1(key, data, hash, diag)) return "";
+  std::string encoded = Base64Encode(hash.data(), hash.size());
+  if (encoded.empty() && diag) *diag = L"Base64Encode 失败";
+  return encoded;
  }
 
  using ParamMap = std::map<std::string, std::string>;
@@ -178,15 +234,27 @@ namespace
  {
   std::wstring ep = endpoint;
   if (ep.empty()) ep = L"soe.cloud.tencent.com";
+ 
+  // 去掉首尾空白，避免手工编辑 INI 时多出的空格进入签名原文。
+  size_t b = 0, e = ep.size();
+  while (b < e && (ep[b] == L' ' || ep[b] == L'\t' || ep[b] == L'\r' || ep[b] == L'\n')) ++b;
+  while (e > b && (ep[e - 1] == L' ' || ep[e - 1] == L'\t' || ep[e - 1] == L'\r' || ep[e - 1] == L'\n')) --e;
+  ep = ep.substr(b, e - b);
 
   size_t scheme = ep.find(L"://");
   if (scheme != std::wstring::npos) ep = ep.substr(scheme + 3);
 
-  size_t slash = ep.find(L'/');
+  size_t slash = ep.find_first_of(L"/?#");
   if (slash != std::wstring::npos) ep = ep.substr(0, slash);
 
   size_t colon = ep.find(L':');
   if (colon != std::wstring::npos) ep = ep.substr(0, colon);
+
+  // 主机名不区分大小写，统一转小写，保证签名原文与实际连接主机一致。
+  for (auto& ch : ep)
+  {
+   if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+  }
 
   if (ep.empty()) return L"soe.cloud.tencent.com";
 
@@ -197,13 +265,68 @@ namespace
   return ep;
  }
 
+ double ClampRange(double v, double lo, double hi)
+ {
+  if (!std::isfinite(v)) return lo;
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+ }
+
+ bool ReadNumber(const nlohmann::json& obj, const char* key, double& out)
+ {
+  if (!obj.is_object() || !obj.contains(key)) return false;
+  const auto& v = obj[key];
+  if (!v.is_number()) return false;
+  out = v.get<double>();
+  return std::isfinite(out);
+ }
+
+ int ReadIntField(const nlohmann::json& obj, const char* key, int def)
+ {
+  if (!obj.is_object() || !obj.contains(key)) return def;
+  const auto& v = obj[key];
+  if (v.is_number()) return static_cast<int>(v.get<double>());
+  if (v.is_boolean()) return v.get<bool>() ? 1 : 0;
+  if (v.is_string())
+  {
+   std::string s = v.get<std::string>();
+   char* end = nullptr;
+   long n = std::strtol(s.c_str(), &end, 10);
+   if (end && end != s.c_str() && *end == '\0') return static_cast<int>(n);
+  }
+  return def;
+ }
+
+ // PronAccuracy / SuggestedScore 为 0~100；PronFluency / PronCompletion 为 0~1。
+ // 旧版/中间结果里可能出现 -1 表示无效，这里统一清洗成可显示的 0~100 分数。
+ double ReadScore100(const nlohmann::json& obj, const char* key)
+ {
+  double v = 0.0;
+  if (!ReadNumber(obj, key, v) || v < 0.0) return 0.0;
+  return ClampRange(v, 0.0, 100.0);
+ }
+
+ double ReadUnitScoreAs100(const nlohmann::json& obj, const char* key)
+ {
+  double v = 0.0;
+  if (!ReadNumber(obj, key, v) || v < 0.0) return 0.0;
+  if (v <= 1.0) v *= 100.0;
+  return ClampRange(v, 0.0, 100.0);
+ }
+
  void ParseSentenceInfo(const nlohmann::json& info, EvalResult& r)
  {
-  r.accuracy = info.value<double>("PronAccuracy", 0.0);
-  r.fluency = info.value<double>("PronFluency", 0.0);
-  r.completeness = info.value<double>("PronCompletion", 0.0);
-  r.totalScore = info.value<double>("SuggestedScore", 0.0);
-  if (r.totalScore <= 0.0) r.totalScore = r.accuracy;
+  r.accuracy = ReadScore100(info, "PronAccuracy");
+  r.fluency = ReadUnitScoreAs100(info, "PronFluency");
+  r.completeness = ReadUnitScoreAs100(info, "PronCompletion");
+
+  double suggested = 0.0;
+  if (ReadNumber(info, "SuggestedScore", suggested) && suggested >= 0.0)
+   r.totalScore = ClampRange(suggested, 0.0, 100.0);
+  else
+   r.totalScore = r.accuracy; // 字段缺失或为 -1 时才回退；合法的 0 分保留
+  r.words.clear();
 
   if (info.contains("Words") && info["Words"].is_array())
   {
@@ -211,13 +334,25 @@ namespace
    for (size_t idx = 0; idx < words.size(); ++idx)
    {
     const auto& wj = words[idx];
+    if (!wj.is_object()) continue;
     EvalWord ew{};
-    ew.word = Utf8ToWide(wj.value<std::string>("Word", ""));
-    ew.accuracy = wj.value<double>("PronAccuracy", 0.0);
-    ew.fluency = wj.value<double>("PronFluency", 0.0);
+    std::string wordU8;
+    if (wj.contains("Word"))
+    {
+     const auto& w = wj["Word"];
+     if (w.is_string()) wordU8 = w.get<std::string>();
+     else if (w.is_number()) wordU8 = w.get<std::string>(); // get<string> 会把数字转成文本
+    }
+    ew.word = Utf8ToWide(wordU8);
+    double acc = 0.0;
+    ew.accuracy = ReadNumber(wj, "PronAccuracy", acc) && acc >= 0.0
+     ? ClampRange(acc, 0.0, 100.0) : 0.0;
+    double flu = 0.0;
+    ew.fluency = ReadNumber(wj, "PronFluency", flu) && flu >= 0.0
+     ? (flu <= 1.0 ? flu : ClampRange(flu / 100.0, 0.0, 1.0)) : 0.0;
     // 官方文档中单词评测结果字段为 Tag；兼容旧字段 MatchTag。
-    if (wj.contains("Tag")) ew.matchTag = wj.value<int>("Tag", -1);
-    else ew.matchTag = wj.value<int>("MatchTag", -1);
+    if (wj.contains("Tag")) ew.matchTag = ReadIntField(wj, "Tag", -1);
+    else ew.matchTag = ReadIntField(wj, "MatchTag", -1);
     r.words.push_back(std::move(ew));
    }
   }
@@ -263,11 +398,192 @@ namespace
  struct SoeReceiveState
  {
   bool failed = false;
+  bool okSeen = false;
   bool finalSeen = false;
   bool hasResult = false;
+  bool resultParseError = false;
   std::wstring error;
   nlohmann::json lastResult;
   std::string lastResultRaw;
+ };
+
+ // 旧版智聆 WebSocket 的 result 字符串是 "{SuggestedScore:-0.36 Words:[{Word:窗 Tag:0}]}"
+ // 这种非标准“类 JSON”文本（键无引号、无逗号）。这里把它规范化为标准 JSON，
+ // 以便复用项目内的严格 JSON 解析器；规范化失败则返回 false。
+ class LooseSoeJson
+ {
+ public:
+  explicit LooseSoeJson(const std::string& text) : s_(text) {}
+
+  bool Normalize(std::string& out)
+  {
+   SkipWs();
+   if (!ParseValue(out, 0)) return false;
+   SkipWs();
+   return i_ == s_.size() && !out.empty() && out[0] == '{';
+  }
+
+ private:
+  const std::string& s_;
+  size_t i_ = 0;
+
+  void SkipWs()
+  {
+   while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\r' || s_[i_] == '\n')) ++i_;
+  }
+
+  bool ParseValue(std::string& out, int depth)
+  {
+   if (depth > 64 || i_ >= s_.size()) return false;
+   const char c = s_[i_];
+   if (c == '{') return ParseObject(out, depth + 1);
+   if (c == '[') return ParseArray(out, depth + 1);
+   if (c == '"') return CopyQuoted(out);
+   return ParseBare(out);
+  }
+
+  bool CopyQuoted(std::string& out)
+  {
+   if (i_ >= s_.size() || s_[i_] != '"') return false;
+   const size_t start = i_++;
+   bool escaped = false;
+   while (i_ < s_.size())
+   {
+    const char c = s_[i_++];
+    if (escaped) { escaped = false; continue; }
+    if (c == '\\') { escaped = true; continue; }
+    if (c == '"') { out.append(s_, start, i_ - start); return true; }
+   }
+   return false;
+  }
+
+  bool ParseBare(std::string& out)
+  {
+   const size_t start = i_;
+   while (i_ < s_.size())
+   {
+    const char c = s_[i_];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == '}' || c == ']') break;
+    ++i_;
+   }
+   if (i_ == start) return false;
+   std::string token = s_.substr(start, i_ - start);
+   if (token == "true" || token == "false" || token == "null")
+   {
+    out += token;
+    return true;
+   }
+   // 严格判断数字，非法数字按字符串处理。
+   char* end = nullptr;
+   const double dv = std::strtod(token.c_str(), &end);
+   if (end == token.c_str() + token.size() && std::isfinite(dv))
+   {
+    out += token;
+    return true;
+   }
+   out += '"';
+   out += nlohmann::json::escape(token);
+   out += '"';
+   return true;
+  }
+
+  bool ParseObject(std::string& out, int depth)
+  {
+   if (i_ >= s_.size() || s_[i_] != '{') return false;
+   ++i_;
+   out += '{';
+   bool first = true;
+   for (;;)
+   {
+    while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\r' || s_[i_] == '\n' || s_[i_] == ',')) ++i_;
+    if (i_ >= s_.size()) return false;
+    if (s_[i_] == '}') { ++i_; out += '}'; return true; }
+
+    std::string key;
+    if (s_[i_] == '"')
+    {
+     if (!CopyQuoted(key)) return false;
+    }
+    else
+    {
+     const size_t kstart = i_;
+     while (i_ < s_.size() && s_[i_] != ':' && s_[i_] != ' ' && s_[i_] != '\t' && s_[i_] != '\r' && s_[i_] != '\n') ++i_;
+     key = s_.substr(kstart, i_ - kstart);
+     if (key.empty()) return false;
+     key = std::string("\"") + nlohmann::json::escape(key) + "\"";
+    }
+    while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t')) ++i_;
+    if (i_ >= s_.size() || s_[i_] != ':') return false;
+    ++i_;
+
+    if (!first) out += ',';
+    first = false;
+    out += key;
+    out += ':';
+
+    // 该非标准格式里 "Key: 下一个Key:..." 表示空字符串值（冒号后紧跟空白）。
+    // 但标准写法 `"Key": "value"` / `Key: -0.36` 也可能带空格，需要向前判断：
+    // 空白后如果已经是下一个 key（或对象/数组结束符）才按空字符串处理。
+    if (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\r' || s_[i_] == '\n'))
+    {
+     size_t p = i_;
+     while (p < s_.size() && (s_[p] == ' ' || s_[p] == '\t' || s_[p] == '\r' || s_[p] == '\n')) ++p;
+     bool nextIsKey = false;
+     if (p >= s_.size() || s_[p] == '}' || s_[p] == ']' || s_[p] == ',')
+     {
+      nextIsKey = true;
+     }
+     else if (s_[p] == '"')
+     {
+      size_t q = p + 1;
+      bool esc = false;
+      while (q < s_.size())
+      {
+       char ch = s_[q++];
+       if (esc) { esc = false; continue; }
+       if (ch == '\\') { esc = true; continue; }
+       if (ch == '"') break;
+      }
+      while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
+      nextIsKey = q < s_.size() && s_[q] == ':';
+     }
+     else
+     {
+      size_t q = p;
+      while (q < s_.size() && s_[q] != ':' && s_[q] != ' ' && s_[q] != '\t' &&
+             s_[q] != '\r' && s_[q] != '\n' && s_[q] != ',' && s_[q] != '}' && s_[q] != ']')
+       ++q;
+      while (q < s_.size() && (s_[q] == ' ' || s_[q] == '\t')) ++q;
+      nextIsKey = q < s_.size() && s_[q] == ':';
+     }
+     if (nextIsKey)
+     {
+      out += "\"\"";
+      continue;
+     }
+     // 不是下一个 key：跳过空白后按真实值解析（支持 `Key: -0.36` / `"Key": "value"`）。
+     i_ = p;
+    }
+    if (!ParseValue(out, depth)) return false;
+   }
+  }
+
+  bool ParseArray(std::string& out, int depth)
+  {
+   if (i_ >= s_.size() || s_[i_] != '[') return false;
+   ++i_;
+   out += '[';
+   bool first = true;
+   for (;;)
+   {
+    while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\r' || s_[i_] == '\n' || s_[i_] == ',')) ++i_;
+    if (i_ >= s_.size()) return false;
+    if (s_[i_] == ']') { ++i_; out += ']'; return true; }
+    if (!first) out += ',';
+    first = false;
+    if (!ParseValue(out, depth)) return false;
+   }
+  }
  };
 
  void ProcessSoeMessage(const std::string& text, SoeReceiveState& state)
@@ -275,15 +591,32 @@ namespace
   try
   {
    auto j = nlohmann::json::parse(text);
-   int code = j.value<int>("code", -1);
-   if (code != 0)
+   if (!j.is_object()) return;
+
+   // 官方消息通常带 code，但兼容帧可能省略 code 或把数字写成字符串；
+   // 只有明确存在且非 0 的 code 才表示错误。
+   if (j.contains("code") && !j["code"].is_null())
    {
-    state.failed = true;
-    std::wstring msg = Utf8ToWide(j.value<std::string>("message", ""));
-    state.error = L"评测失败（错误码 " + std::to_wstring(code) + L"）";
-    if (!msg.empty()) state.error += L"：" + msg;
-    return;
+    int code = ReadIntField(j, "code", -2);
+    if (code == -2)
+    {
+     state.failed = true;
+     state.error = L"评测失败：服务端返回了无法识别的状态码";
+     return;
+    }
+    if (code != 0)
+    {
+     state.failed = true;
+     std::wstring msg;
+     if (j.contains("message") && j["message"].is_string())
+      msg = Utf8ToWide(j["message"].get<std::string>());
+     state.error = L"评测失败（错误码 " + std::to_wstring(code) + L"）";
+     if (!msg.empty()) state.error += L"：" + msg;
+     return;
+    }
    }
+
+   state.okSeen = true;
 
    if (j.contains("result") && !j["result"].is_null())
    {
@@ -293,26 +626,65 @@ namespace
      // 轻量 JSON 库不提供序列化，因此保留整条消息作为原始返回。
      state.lastResultRaw = text;
      state.hasResult = true;
+     state.resultParseError = false;
     }
     else if (j["result"].is_string())
     {
      std::string inner = j["result"].get<std::string>();
-     state.lastResultRaw = inner;
-     try
+     // 中间帧可能携带空 result，先忽略，继续等待最终结果。
+     const size_t firstNonWs = inner.find_first_not_of(" \t\r\n");
+     if (firstNonWs != std::string::npos)
      {
-      state.lastResult = nlohmann::json::parse(inner);
-      state.hasResult = true;
+      bool parsed = false;
+      std::string normalized;
+      nlohmann::json parsedResult;
+      try
+      {
+       parsedResult = nlohmann::json::parse(inner);
+       parsed = true;
+       normalized = inner;
+      }
+      catch (...)
+      {
+       // 兼容旧版服务端返回的非标准类 JSON 文本。
+       try
+       {
+        std::string loose;
+        if (LooseSoeJson(inner).Normalize(loose))
+        {
+         parsedResult = nlohmann::json::parse(loose);
+         parsed = true;
+         normalized = std::move(loose);
+        }
+       }
+       catch (...)
+       {
+        parsed = false;
+       }
+      }
+      if (!parsed || !parsedResult.is_object())
+      {
+       // 不立即判死：可能只是某个中间帧异常，后续还有合法最终结果。
+       state.resultParseError = true;
+       state.error = L"评测结果解析失败（result 不是合法评测 JSON）";
+      }
+      else
+      {
+       state.lastResult = std::move(parsedResult);
+       state.lastResultRaw = normalized;
+       state.hasResult = true;
+       state.resultParseError = false;
+      }
      }
-     catch (...)
-     {
-      // result 本身可能是转义字符串；解析失败时保留原始文本，解析结果置空。
-      state.lastResult = nlohmann::json();
-      state.hasResult = true;
-     }
+    }
+    else
+    {
+     state.resultParseError = true;
+     state.error = L"评测结果格式异常（result 不是对象或字符串）";
     }
    }
 
-   if (j.value<int>("final", 0) == 1) state.finalSeen = true;
+   if (ReadIntField(j, "final", 0) == 1) state.finalSeen = true;
   }
   catch (...)
   {
@@ -343,8 +715,9 @@ namespace
    try
    {
     auto j = nlohmann::json::parse(body);
-    int code = j.value<int>("code", -1);
-    std::string msg = j.value<std::string>("message", "");
+    int code = ReadIntField(j, "code", -1);
+    std::string msg;
+    if (j.contains("message") && j["message"].is_string()) msg = j["message"].get<std::string>();
     detail += L"，错误码 " + std::to_wstring(code);
     if (!msg.empty()) detail += L"：" + Utf8ToWide(msg);
    }
@@ -453,7 +826,61 @@ namespace
    goto cleanup;
   }
 
+  // 升级成功后服务端会先返回一条 JSON 握手响应：
+  // {"code":0,"message":"success",...} 表示鉴权通过；鉴权/参数失败时返回非 0 code
+  // 并主动断开连接。必须先读取这条响应再发送音频，否则服务端关闭连接会被误报为
+  // “发送音频数据失败，错误码 12030”，真正原因（如 4002 密钥不存在）被掩盖。
   {
+   SoeReceiveState hs;
+   std::string handshakeText;
+   while (!hs.failed && !hs.okSeen && !hs.hasResult && !hs.finalSeen)
+   {
+    BYTE buf[8192] = {};
+    DWORD bytesRead = 0;
+    WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
+    DWORD err = ::WinHttpWebSocketReceive(hWebSocket, buf, sizeof(buf), &bytesRead, &bufferType);
+    if (err != ERROR_SUCCESS)
+    {
+     res.error = L"读取握手响应失败，错误码 " + std::to_wstring(err);
+     goto cleanup;
+    }
+    if (bufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE)
+    {
+     // 连接在握手响应前被关闭；若此前已解析到错误信息，下面统一返回。
+     break;
+    }
+    if (bufferType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
+        bufferType == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE)
+    {
+     handshakeText.append(reinterpret_cast<const char*>(buf), bytesRead);
+     std::string message;
+     while (ExtractJsonObject(handshakeText, message))
+     {
+      ProcessSoeMessage(message, hs);
+      if (hs.failed || hs.okSeen || hs.hasResult || hs.finalSeen) break;
+     }
+    }
+   }
+   if (hs.failed)
+   {
+    res.error = hs.error;
+    goto cleanup;
+   }
+   if (!hs.okSeen && !hs.hasResult && !hs.finalSeen)
+   {
+    res.error = L"WebSocket 握手未收到服务端确认（连接被关闭）";
+    goto cleanup;
+   }
+  }
+
+  {
+   // 录音识别模式（rec_mode=1）要求把整段音频作为一个 binary message 一次性发送。
+   // 官方 SDK 也是直接发送完整音频；不要拆成多条消息，否则可能触发 4000/4011 错误。
+   if (audio.size() > 0xFFFFFFFFull)
+   {
+    res.error = L"音频数据过大，无法发送";
+    goto cleanup;
+   }
    DWORD err = ::WinHttpWebSocketSend(hWebSocket,
                                       WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
                                       const_cast<uint8_t*>(audio.data()),
@@ -479,6 +906,7 @@ namespace
   {
    SoeReceiveState rx;
    std::string textBuf;
+   bool connectionClosed = false;
 
    for (;;)
    {
@@ -488,8 +916,8 @@ namespace
     DWORD err = ::WinHttpWebSocketReceive(hWebSocket, buf, sizeof(buf), &bytesRead, &bufferType);
     if (err != ERROR_SUCCESS)
     {
-     // 已拿到结果或最终标记后，服务端主动断开连接视为正常结束。
-     if (!rx.finalSeen && !rx.hasResult)
+     // 只有已收到 final=1 才算正常结束；仅收到中间 result 时连接超时/断开都按失败处理。
+     if (!rx.finalSeen)
      {
       res.error = L"接收评测结果失败，错误码 " + std::to_wstring(err);
       goto cleanup;
@@ -498,7 +926,10 @@ namespace
     }
 
     if (bufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE)
+    {
+     connectionClosed = true;
      break;
+    }
 
     if (bufferType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
         bufferType == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE)
@@ -521,13 +952,36 @@ namespace
     goto cleanup;
    }
 
-   if (!rx.hasResult)
+   if (!rx.finalSeen)
    {
-    res.error = L"未收到评测结果（连接提前关闭）";
+    if (rx.resultParseError && !rx.hasResult && !rx.error.empty()) res.error = rx.error;
+    else if (connectionClosed) res.error = L"连接在返回最终评测结果前关闭（未收到 final=1）";
+    else res.error = L"未收到 final=1 最终结束标识，评测结果不完整";
     goto cleanup;
    }
 
-   ParseSentenceInfo(rx.lastResult, res);
+   if (!rx.hasResult)
+   {
+    res.error = rx.resultParseError && !rx.error.empty()
+     ? rx.error : L"未收到评测结果（服务端未返回有效 result）";
+    goto cleanup;
+   }
+
+   if (!rx.lastResult.is_object())
+   {
+    res.error = L"评测结果格式异常";
+    goto cleanup;
+   }
+
+   try
+   {
+    ParseSentenceInfo(rx.lastResult, res);
+   }
+   catch (...)
+   {
+    res.error = L"评测结果解析失败（字段格式异常）";
+    goto cleanup;
+   }
    res.success = true;
    res.rawJson = rx.lastResultRaw;
   }
@@ -553,15 +1007,44 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
 {
  EvalResult res{};
 
- unsigned long long appId = 0;
- try
+ // 目前只实现了腾讯智聆新版 WebSocket 协议；不支持的 provider 明确拒绝，避免误调用。
+ if (!cfg.provider.empty() && cfg.provider != L"tencent_soen" && cfg.provider != L"tencent")
  {
-  appId = std::stoull(appIdStr);
- }
- catch (...)
- {
-  res.error = L"AppId格式错误，必须是数字";
+  res.error = L"暂不支持的评测服务商：" + cfg.provider + L"（当前仅支持 tencent_soen）";
   return res;
+ }
+
+ unsigned long long appId = 0;
+ {
+  std::string appIdU8 = WideToUtf8(appIdStr);
+  // 去除首尾空白，要求整串为纯数字，避免 std::stoull("123abc") 静默接受。
+  size_t b = 0, e = appIdU8.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(appIdU8[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(appIdU8[e - 1]))) --e;
+  if (b == e)
+  {
+   res.error = L"AppId不能为空";
+   return res;
+  }
+  bool allDigits = true;
+  for (size_t i = b; i < e; ++i)
+  {
+   if (!std::isdigit(static_cast<unsigned char>(appIdU8[i]))) { allDigits = false; break; }
+  }
+  if (!allDigits)
+  {
+   res.error = L"AppId格式错误，必须是数字";
+   return res;
+  }
+  try
+  {
+   appId = std::stoull(appIdU8.substr(b, e - b));
+  }
+  catch (...)
+  {
+   res.error = L"AppId格式错误，必须是数字";
+   return res;
+  }
  }
 
  if (wavData.size() <= 44)
@@ -605,10 +1088,12 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
 
  // 生成签名时不对参数做 URL 编码；实际请求时才对 key/value 做 URL 编码。
  std::string signSource = BuildSignSource(host, path, appId, params);
- std::string signatureRaw = HmacSha1Base64(WideToUtf8(cfg.secretKey), signSource);
+ std::wstring signDiag;
+ std::string signatureRaw = HmacSha1Base64(WideToUtf8(cfg.secretKey), signSource, &signDiag);
  if (signatureRaw.empty())
  {
   res.error = L"签名计算失败";
+  if (!signDiag.empty()) res.error += L"：" + signDiag;
   return res;
  }
  params["signature"] = signatureRaw;
@@ -630,8 +1115,10 @@ EvalResult EvaluateSpeech(const EvalConfig& cfg,
  res = SoeWebSocketEvaluate(hostW, Utf8ToWide(pathAndQuery), wavData, timeout);
  if (!res.success) return res;
 
+ #ifdef _DEBUG
  OutputDebugStringA("==== SOE RAW RESULT BEGIN ====\n");
  OutputDebugStringA(res.rawJson.c_str());
  OutputDebugStringA("\n==== SOE RAW RESULT END ====\n");
+#endif
  return res;
 }
